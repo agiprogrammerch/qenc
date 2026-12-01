@@ -81,7 +81,7 @@ Uses Storage Access Framework (`content://`) with Scoped-Storage-safe output dir
 There are two distinct default paths of decryption, depending on whether the user typed anything in Extract to folder.
 If empty field / fallback (the "default"):
 ```
-Android/data/dev.arushshakya.qenc/files/QENC/decrypted/archive_1761964800
+Android/data/dev.arushshakya.qenc/files/Documents/QENC/decrypted/archive_1761964800
 ```
 ### Headless CLI (`qenc`)
 ```bash
