@@ -4,11 +4,16 @@
  * Deterministic, idempotent post-`tauri android init` patch script for QENC.
  *
  * Runs in Phase 5 CI right after `npx tauri android init --ci` and:
- *   1. Enforces minSdk = 24 (Android 7.0), compileSdk = 36, targetSdk = 36 (Android 16).
+ *   1. Enforces minSdk = 24 (Android 7.0), compileSdk = 36, targetSdk = 36 (Android 16)
+ *      in the APP module's build.gradle.kts.
  *   2. Injects an env-driven release `signingConfig` reading:
  *        QENC_KEYSTORE_PATH, QENC_KEYSTORE_PASSWORD, QENC_KEY_ALIAS, QENC_KEY_PASSWORD
  *      when those vars are present; falls back cleanly (debug/unsigned) otherwise.
- *   3. Ensures `android:enableOnBackInvokedCallback="true"` in AndroidManifest.xml
+ *   3. Floors every `com.android.library` SUBPROJECT to compileSdk 36 in the ROOT
+ *      build.gradle.kts, so AAR dependencies built against a newer AGP
+ *      (e.g. `tauri-plugin-android-fs` -> `:tauri-plugin-android-fs:checkReleaseAarMetadata`)
+ *      do not fail with "compileSdk = 34 is less than the version used by :tauri-android".
+ *   4. Ensures `android:enableOnBackInvokedCallback="true"` in AndroidManifest.xml
  *      for Android 13-16 predictive-back compatibility.
  *
  * Pure Node (no npm dependencies). Fails loudly with clear diagnostics if an
@@ -24,9 +29,13 @@ const COMPILE_SDK = 36;
 const TARGET_SDK = 36;
 const MARKER = '// >>> QENC_ANDROID_PATCH >>>';
 const MARKER_END = '// <<< QENC_ANDROID_PATCH <<<';
+// Markers for the ROOT build.gradle.kts subproject floor (see step 3 above).
+const ROOT_MARKER = '// QENC_SUBPROJECT_COMPILE_SDK_PATCH';
+const ROOT_MARKER_END = '// QENC_SUBPROJECT_COMPILE_SDK_PATCH_END';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
-const androidAppDir = join(scriptDir, '..', 'src-tauri', 'gen', 'android', 'app');
+const androidRootDir = join(scriptDir, '..', 'src-tauri', 'gen', 'android');
+const androidAppDir = join(androidRootDir, 'app');
 
 function fail(message) {
   console.error(`patch-android-project: ${message}`);
@@ -34,21 +43,24 @@ function fail(message) {
 }
 
 function locateFiles() {
-  const gradleCandidates = [
-    join(androidAppDir, 'build.gradle.kts'),
-    join(scriptDir, '..', 'src-tauri', 'gen', 'android', 'build.gradle.kts'),
-  ];
+  const gradle = join(androidAppDir, 'build.gradle.kts');
+  const rootGradle = join(androidRootDir, 'build.gradle.kts');
   const manifestCandidates = [
     join(androidAppDir, 'src', 'main', 'AndroidManifest.xml'),
     join(androidAppDir, 'src', 'main', 'AndroidManifest'),
   ];
 
-  const gradle = gradleCandidates.find((p) => existsSync(p));
   const manifest = manifestCandidates.find((p) => existsSync(p));
 
-  if (!gradle) {
+  if (!existsSync(gradle)) {
     fail(
       `could not find app build.gradle.kts under src-tauri/gen/android/app/. ` +
+        `Did 'npx tauri android init --ci' run before this script?`
+    );
+  }
+  if (!existsSync(rootGradle)) {
+    fail(
+      `could not find the ROOT build.gradle.kts under src-tauri/gen/android/. ` +
         `Did 'npx tauri android init --ci' run before this script?`
     );
   }
@@ -58,7 +70,7 @@ function locateFiles() {
         `Did 'npx tauri android init --ci' run before this script?`
     );
   }
-  return { gradle, manifest };
+  return { gradle, rootGradle, manifest };
 }
 
 /**
@@ -166,6 +178,51 @@ ${MARKER_END}
   return src;
 }
 
+/**
+ * Idempotently injects a compileSdk floor for every Android library subproject
+ * into the ROOT build.gradle.kts.
+ *
+ * Why this exists: `tauri-plugin-android-fs` (like every AGP 9-era Rust Android
+ * plugin) is built against AGP with compileSdk 36, while the Tauri template's
+ * root project pins subprojects to 34. Gradle then aborts the whole build during
+ * metadata verification:
+ *
+ *   > Failed to query the value of task ':tauri-plugin-android-fs:checkReleaseAarMetadata'
+ *     ... compileSdk = 34 is less than the version used by :tauri-android (36)
+ *
+ * Patching only the app module cannot fix this: the check runs per-subproject,
+ * on the plugin's own AAR. A `subprojects { ... }` block in the ROOT script
+ * applies to every library module, however deeply it transpiles through the
+ * Gradle configuration phase, so this one injection covers the app module AND
+ * every Rust-backed Android plugin.
+ *
+ * Idempotency uses the SAME strip pattern as the app-module patch: the leading
+ * `\n?` consumes the blank line that precedes the marker, so re-running never
+ * grows the file and never accumulates blank lines.
+ */
+function patchRootGradle(original) {
+  let src = original;
+  // Strip a previous copy before re-injecting (keeps the file byte-stable
+  // across repeated runs in CI and on the developer's machine).
+  src = src.replace(new RegExp(`\\n?${ROOT_MARKER}[\\s\\S]*?${ROOT_MARKER_END}\\n?`, 'm'), '');
+
+  const block = `
+${ROOT_MARKER}
+subprojects {
+    plugins.withId("com.android.library") {
+        extensions.findByType(com.android.build.api.variant.LibraryAndroidComponentsExtension::class.java)?.finalizeDsl { ext ->
+            if ((ext.compileSdk ?: 0) < ${COMPILE_SDK}) {
+                ext.compileSdk = ${COMPILE_SDK}
+            }
+        }
+    }
+}
+${ROOT_MARKER_END}
+`;
+  src += block;
+  return src;
+}
+
 function patchManifest(original) {
   let src = original;
   if (src.includes('android:enableOnBackInvokedCallback')) {
@@ -216,7 +273,7 @@ function patchIconBackground() {
 }
 
 function main() {
-  const { gradle, manifest } = locateFiles();
+  const { gradle, rootGradle, manifest } = locateFiles();
 
   const gradleSrc = readFileSync(gradle, 'utf8');
   const patchedGradle = patchGradle(gradleSrc);
@@ -225,6 +282,15 @@ function main() {
     console.log(`patch-android-project: patched ${gradle}`);
   } else {
     console.log(`patch-android-project: ${gradle} already up to date`);
+  }
+
+  const rootGradleSrc = readFileSync(rootGradle, 'utf8');
+  const patchedRootGradle = patchRootGradle(rootGradleSrc);
+  if (patchedRootGradle !== rootGradleSrc) {
+    writeFileSync(rootGradle, patchedRootGradle);
+    console.log(`patch-android-project: patched ${rootGradle} (subproject compileSdk floor)`);
+  } else {
+    console.log(`patch-android-project: ${rootGradle} already up to date (subproject compileSdk floor)`);
   }
 
   const manifestSrc = readFileSync(manifest, 'utf8');
@@ -246,6 +312,7 @@ function main() {
     Boolean(process.env.QENC_KEY_PASSWORD);
   console.log(
     `patch-android-project: SDK floors -> minSdk=${MIN_SDK}, compileSdk=${COMPILE_SDK}, targetSdk=${TARGET_SDK}; ` +
+      `library subprojects also floored to compileSdk=${COMPILE_SDK} in the ROOT build.gradle.kts; ` +
       `release signing ${signingConfigured ? 'ENABLED' : 'NOT configured (falls back to debug/unsigned)'}.`
   );
 }
