@@ -78,6 +78,11 @@ adb install qenc-1.0.0-android-7-to-16-universal.apk   # arm64 + armv7
 ```
 Uses Storage Access Framework (`content://`) with Scoped-Storage-safe output directories; no broad storage permissions.
 
+There are two distinct default paths of decryption, depending on whether the user typed anything in Extract to folder.
+If empty field / fallback (the "default"):
+```
+Android/data/dev.arushshakya.qenc/files/QENC/decrypted/archive_1761964800
+```
 ### Headless CLI (`qenc`)
 ```bash
 qenc keygen  -o keys/alice --passphrase "pass"   # X25519 + ML-KEM-1024 keypair
