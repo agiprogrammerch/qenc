@@ -642,8 +642,23 @@ async function runDecrypt(): Promise<void> {
     showToast({
       type: 'success',
       title: 'Decryption Complete',
-      message: `Extracted to ${formatBytes(summary.outputSize ?? 0)} in ${formatDuration(summary.elapsedMs ?? 0)}`,
+      message: `Extracted to ${summary.outputPath || 'output folder'} (${formatBytes(summary.outputSize ?? 0)}) in ${formatDuration(summary.elapsedMs ?? 0)}`,
     });
+
+    // Android Scoped Storage fallback: if the app had to redirect the output to
+    // an app-writable folder, tell the user exactly where the files landed and
+    // point the "Extract to folder" field at that folder.
+    const requested = state.decrypt.outputPath;
+    const actual = summary.outputPath ?? '';
+    if (actual && requested && normalizeDir(actual) !== normalizeDir(requested)) {
+      showToast({
+        type: 'warning',
+        title: 'Saved to app storage',
+        message: `Android would not let QENC write to ${requested}, so the files were extracted to ${actual}`,
+      });
+      els.decryptOutput.value = actual;
+      state.decrypt.outputPath = actual;
+    }
     // Reset form
     state.decrypt.inputPath = '';
     state.decrypt.metadata = null;
@@ -896,6 +911,17 @@ function applyMobileCopy(): void {
     if (text) text.textContent = 'Tap to Select .qenc File';
     if (hint) hint.textContent = 'Pick from your storage';
   }
+}
+
+// Normalizes a folder path for comparison: strips a trailing `/.` (Android's
+// storage root form) and trailing separators, and treats Windows and POSIX
+// separators alike.
+function normalizeDir(p: string): string {
+  if (!p) return '';
+  let s = p.replace(/\\/g, '/').trim();
+  while (s.endsWith('/.')) s = s.slice(0, -2);
+  while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+  return s;
 }
 
 function showUltraHintIfNeeded(): void {

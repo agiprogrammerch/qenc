@@ -272,10 +272,15 @@ pub fn encrypt_stream<P: AsRef<Path>, W: Write + Send>(
 ///
 /// Uses the same GNU TAR -> Zstd -> 1 MiB chunked XChaCha20-Poly1305 pipeline as
 /// [`encrypt_stream`], without copying files to temp storage. Returns summary stats.
+///
+/// The writer is borrowed (`&mut W`) rather than taken by value so the caller
+/// keeps ownership and can explicitly `flush()` + `sync_all()` afterwards —
+/// essential on Android, where the destination is a `ParcelFileDescriptor`-
+/// backed file whose buffered tail must be persisted before the fd is closed.
 #[allow(clippy::needless_pass_by_value)]
 pub fn encrypt_named_streams<W: Write + Send>(
     entries: Vec<NamedStreamInput>,
-    mut writer: W,
+    writer: &mut W,
     options: &EncryptOptions,
     progress_cb: Option<ProgressCallback>,
     cancel: Arc<AtomicBool>,
@@ -390,7 +395,8 @@ pub fn encrypt_named_streams<W: Write + Send>(
         let nonce = build_chunk_nonce(&nonce_prefix, chunk_index);
         let aad = build_chunk_aad(&header_hash, chunk_index, is_final);
         let ciphertext = encrypt_chunk(&master_key, &nonce, &aad, chunk)?;
-        write_chunk_record(&mut writer, is_final, &ciphertext)?;
+        // `writer` is already `&mut W`; pass it directly (no `&mut &mut W`).
+        write_chunk_record(writer, is_final, &ciphertext)?;
 
         offset += chunk_len;
         chunk_index += 1;
@@ -955,8 +961,12 @@ mod tests {
 
         let dest = TempDir::new().unwrap();
         let result = decrypt_stream(File::open(&output).unwrap(), dest.path(), decrypt_options);
-        // Truncation causes Io UnexpectedEof during chunk reading
-        assert!(matches!(result, Err(QencError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof));
+        // Truncation mid-record is reported as an explicit InvalidFormat error
+        // instead of a bare "failed to fill whole buffer" I/O error.
+        assert!(
+            matches!(&result, Err(QencError::InvalidFormat(m)) if m.contains("Truncated container")),
+            "expected InvalidFormat (truncated container), got {result:?}"
+        );
     }
 
     #[test]
@@ -1337,14 +1347,20 @@ mod tests {
             passphrase: Some("named pass".into()),
             ..Default::default()
         };
-        let stats = encrypt_named_streams(
-            entries,
-            File::create(&output).unwrap(),
-            &options,
-            Some(Box::new(move |e| events_c.lock().unwrap().push(e))),
-            Arc::new(AtomicBool::new(false)),
-        )
-        .unwrap();
+        let stats = {
+            let mut f = File::create(&output).unwrap();
+            let stats = encrypt_named_streams(
+                entries,
+                &mut f,
+                &options,
+                Some(Box::new(move |e| events_c.lock().unwrap().push(e))),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+            f.flush().unwrap();
+            f.sync_all().unwrap();
+            stats
+        };
         assert_eq!(stats.original_size, total_in);
         assert!(stats.output_size > 0);
 
@@ -1401,7 +1417,12 @@ mod tests {
             recipient_pubkey_path: Some(pub_path.to_string_lossy().into_owned()),
             ..Default::default()
         };
-        encrypt_named_streams(entries, File::create(&output).unwrap(), &options, None, Arc::new(AtomicBool::new(false))).unwrap();
+        {
+        let mut f = File::create(&output).unwrap();
+        encrypt_named_streams(entries, &mut f, &options, None, Arc::new(AtomicBool::new(false))).unwrap();
+        f.flush().unwrap();
+        f.sync_all().unwrap();
+    }
 
         let meta = crate::inspect_header(&mut File::open(&output).unwrap()).unwrap();
         assert_eq!(meta.key_mode, KeyMode::HybridPqc);

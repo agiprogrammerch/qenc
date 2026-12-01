@@ -222,6 +222,9 @@ pub enum QencError {
     #[error("Invalid header: {0}")]
     InvalidHeader(String),
 
+    #[error("Invalid container format: {0}")]
+    InvalidFormat(String),
+
     #[error("Invalid magic bytes: expected QENC")]
     InvalidMagic,
 
@@ -398,7 +401,7 @@ pub fn encrypt_stream<P: AsRef<Path>, W: Write + Send>(
 /// buffers, etc.) into a `.qenc` container without temp copies. Returns stats.
 pub fn encrypt_named_streams<W: Write + Send>(
     entries: Vec<NamedStreamInput>,
-    writer: W,
+    writer: &mut W,
     options: &EncryptOptions,
     progress_cb: Option<ProgressCallback>,
     cancel: Arc<AtomicBool>,

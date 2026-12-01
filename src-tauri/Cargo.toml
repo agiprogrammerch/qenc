@@ -1,6 +1,6 @@
 [package]
 name = "qenc-gui"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "QENC Desktop GUI - Post-Quantum Encrypted Container with Hybrid X25519 + ML-KEM-1024 encryption"
 authors = ["QENC Contributors <https://github.com/qenc/qenc>"]

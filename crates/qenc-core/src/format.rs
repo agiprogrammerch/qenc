@@ -293,6 +293,18 @@ pub struct ChunkRecord {
 }
 
 /// Reads a chunk record from the stream.
+///
+/// EOF handling is deliberately asymmetric:
+///
+/// * An EOF on the 1-byte chunk **flag** is the clean end-of-archive marker and
+///   returns `Ok(None)` (the loop in [`crate::decrypt_stream`] then verifies the
+///   final-chunk flag was seen).
+/// * An EOF *after* the flag — while reading the 4-byte ciphertext length or the
+///   ciphertext itself — means the container was truncated mid-record. That is
+///   reported as [`QencError::InvalidFormat`], NOT as a bare
+///   `I/O error: failed to fill whole buffer`, so callers (and users) can tell a
+///   genuinely corrupt container apart from an exhausted/EOF-positioned reader
+///   (the classic symptom of a missing `seek(SeekFrom::Start(0))` rewind).
 pub fn read_chunk_record<R: Read>(reader: &mut R) -> Result<Option<ChunkRecord>> {
     let mut flag = [0u8; 1];
     match reader.read_exact(&mut flag) {
@@ -306,14 +318,30 @@ pub fn read_chunk_record<R: Read>(reader: &mut R) -> Result<Option<ChunkRecord>>
         return Err(QencError::InvalidHeader(format!("Invalid chunk flag: {}", flag[0])));
     }
 
-    let ciphertext_len = reader.read_u32::<LittleEndian>()? as usize;
+    let ciphertext_len = match reader.read_u32::<LittleEndian>() {
+        Ok(v) => v as usize,
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(QencError::InvalidFormat(
+                "Truncated container: unexpected end of stream while reading encrypted chunk length".into(),
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
     // Ciphertext includes 16-byte Poly1305 tag
     if ciphertext_len < 16 {
         return Err(QencError::InvalidHeader("Ciphertext too short for AEAD tag".into()));
     }
 
     let mut ciphertext = vec![0u8; ciphertext_len];
-    reader.read_exact(&mut ciphertext)?;
+    match reader.read_exact(&mut ciphertext) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(QencError::InvalidFormat(
+                "Truncated container: unexpected end of stream while reading encrypted chunk".into(),
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    }
 
     Ok(Some(ChunkRecord { is_final, ciphertext }))
 }

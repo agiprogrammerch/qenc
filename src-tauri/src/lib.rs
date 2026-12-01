@@ -15,7 +15,7 @@
     clippy::multiple_crate_versions,
 )]
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -191,9 +191,21 @@ pub fn open_writable_handle<R: Runtime>(
 }
 
 /// Returns the exact byte length of a URI/path handle (seeks to the end).
+///
+/// Cursor-safe: the caller's position is saved, the file is measured, and the
+/// original offset is restored before returning. This makes `stream_len` safe to
+/// call on a handle that is about to be handed to a reader — the previous
+/// implementation left the cursor at EOF, which made the very first `read_exact`
+/// fail with `I/O error: failed to fill whole buffer` (the Android decrypt bug).
 #[must_use]
 pub fn stream_len(mut file: &std::fs::File) -> u64 {
-    file.seek(SeekFrom::End(0)).unwrap_or(0)
+    let pos = file.stream_position().unwrap_or(0);
+    let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
+    // Restore the original offset. A failure here is intentionally swallowed:
+    // callers that need to read from the start rewind explicitly (and re-open
+    // non-seekable handles if necessary), so we never strand a cursor silently.
+    let _ = file.seek(SeekFrom::Start(pos));
+    len
 }
 
 /// Extracts a clean display filename from a path or Android SAF URI.
@@ -223,6 +235,54 @@ fn is_writable_dir(p: &std::path::Path) -> bool {
             true
         }
         Err(_) => false,
+    }
+}
+
+/// Normalizes a user-selected output directory for cross-platform comparison.
+///
+/// Android's document picker can return the storage root as
+/// `/storage/emulated/0/.` — a valid path that normalizes to
+/// `/storage/emulated/0` but defeats naive writability probes and Scoped
+/// Storage checks. This strips redundant `.` components and trailing
+/// separators so the resulting string is a clean directory path.
+fn normalize_output_dir(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut s = raw.replace('\\', "/");
+    // Collapse a trailing `/.` (possibly repeated, e.g. `/a/./.`) into `/a`.
+    while let Some(stripped) = s.strip_suffix("/.") {
+        s = stripped.to_string();
+    }
+    // A bare `.` or `./` means "current directory" — normalize to `/`.
+    if s == "." || s == "./" {
+        return "/".to_string();
+    }
+    // Drop trailing separators (but keep a lone root `/`).
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+/// Reduces a display name to a safe single path component for a directory name.
+///
+/// Keeps alphanumerics, `-`, `_` and `.`; everything else (path separators,
+/// SAF percent-decoded junk, `..`, NUL) becomes `_`. Empty results become
+/// `qenc` so the fallback directory is always a valid, non-traversing name.
+fn sanitized_stem(display_name: &str) -> String {
+    let stem = PathBuf::from(display_name)
+        .file_stem()
+        .map_or_else(|| display_name.to_string(), |s| s.to_string_lossy().into_owned());
+    let cleaned: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+        .collect();
+    let trimmed = cleaned.trim_matches('.').trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "qenc".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -405,6 +465,12 @@ pub struct OperationSummaryDto {
     pub compression_ratio_percent: f64,
     pub elapsed_ms: u64,
     pub avg_mb_per_sec: f64,
+    /// The directory the operation ACTUALLY wrote to.
+    ///
+    /// On Android this may differ from the requested one: when the chosen folder
+    /// is not writable under Scoped Storage, `decrypt_container` transparently
+    /// falls back to an app-writable directory, and this field tells the UI
+    /// where the files really landed.
     pub output_path: String,
 }
 
@@ -706,13 +772,28 @@ async fn encrypt_files<R: Runtime>(
                 let name = extract_display_name(p, idx);
                 entries.push(NamedStreamInput { name, size, reader: Box::new(f) });
             }
-            encrypt_named_streams(
+            // Write through an explicit BufWriter we own, so we can finalize it
+            // ourselves. Android SAF writes go through a ParcelFileDescriptor-
+            // backed `std::fs::File`; without an explicit `flush()` +
+            // `sync_all()` before the file is dropped, the last buffered bytes
+            // can be lost and the resulting `.qenc` silently truncated — a
+            // container whose header `inspect`s fine but whose body fails to
+            // decrypt.
+            let mut buf_writer = std::io::BufWriter::new(writer_file);
+            let stats = encrypt_named_streams(
                 entries,
-                std::io::BufWriter::new(writer_file),
+                &mut buf_writer,
                 &core_opts,
                 Some(Box::new(move |event| emit_progress(&app_p, event))),
                 cancel,
-            )
+            )?;
+            buf_writer.flush()?;
+            let mut inner = buf_writer.into_inner().map_err(|e| {
+                QencError::Io(std::io::Error::other(e.to_string()))
+            })?;
+            inner.flush()?;
+            inner.sync_all()?;
+            Ok::<_, QencError>(stats)
         })
         .await
         .map_err(|e| GuiError::InvalidArgument(format!("Join error: {e}")))?;
@@ -838,21 +919,62 @@ async fn decrypt_container<R: Runtime>(
         other => other.cloned(),
     };
 
-    // Determine the extraction directory. On mobile with no explicit folder,
-    // auto-create `<mobile_root>/decrypted/<stem>_<timestamp>`.
-    let output = if req.output.is_empty() && cfg!(mobile) {
-        let root = resolve_mobile_storage_root(&app)?;
-        let stem = PathBuf::from(extract_display_name(&req.input, 0))
-            .file_stem()
-            .map_or_else(|| "qenc".into(), |s| s.to_string_lossy().into_owned());
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        root.join("decrypted").join(format!("{stem}_{ts}"))
+    // Determine the extraction directory.
+    //
+    // Android's document picker can hand back raw storage paths such as
+    // `/storage/emulated/0/.` (the volume root with an empty relative segment).
+    // Under Android 11+ Scoped Storage with `targetSdk >= 30` the app has no
+    // direct write grant there, so a raw `std::fs` write fails with EACCES —
+    // but only AFTER the expensive Argon2id KDF, which is a terrible failure
+    // mode. We therefore normalize the path and probe writability up front, and
+    // on mobile fall back to a guaranteed app-writable directory.
+    //
+    // `cfg!(mobile)` (rather than `#[cfg(mobile)]`) keeps BOTH branches compiled
+    // and type-checked on desktop, where the mobile fallback is still reachable
+    // in tests.
+    let output = if cfg!(mobile) {
+        let normalized = normalize_output_dir(&req.output);
+        let writable = !normalized.is_empty()
+            && !is_content_or_file_uri(&normalized)
+            && {
+                let candidate = PathBuf::from(&normalized);
+                std::fs::create_dir_all(&candidate).is_ok() && is_writable_dir(&candidate)
+            };
+        if writable {
+            PathBuf::from(normalized)
+        } else {
+            // Guaranteed app-writable fallback:
+            // `<mobile_root>/decrypted/<stem>_<timestamp>`.
+            let root = resolve_mobile_storage_root(&app)?;
+            let stem = sanitized_stem(&extract_display_name(&req.input, 0));
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let dir = root.join("decrypted").join(format!("{stem}_{ts}"));
+            std::fs::create_dir_all(&dir).map_err(GuiError::Io)?;
+            if !is_writable_dir(&dir) {
+                return Err(GuiError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "No writable QENC output directory is available (tried {} and {})",
+                        PathBuf::from(normalized).display(),
+                        dir.display()
+                    ),
+                )));
+            }
+            dir
+        }
     } else {
-        PathBuf::from(&req.output)
+        let out = PathBuf::from(normalize_output_dir(&req.output));
+        std::fs::create_dir_all(&out).map_err(GuiError::Io)?;
+        if !is_writable_dir(&out) {
+            return Err(GuiError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Output directory is not writable: {}", out.display()),
+            )));
+        }
+        out
     };
-    std::fs::create_dir_all(&output).map_err(GuiError::Io)?;
 
     let options = DecryptOptions {
         passphrase: req.passphrase,
@@ -872,10 +994,27 @@ async fn decrypt_container<R: Runtime>(
     // Open the .qenc source (URI-aware), measure its exact size for linear progress.
     let app_r2 = app.clone();
     let input_uri2 = req.input.clone();
-    let source = spawn_blocking(move || open_readable_handle(&app_r2, &input_uri2).map_err(GuiError::Storage))
+    let mut source = spawn_blocking(move || open_readable_handle(&app_r2, &input_uri2).map_err(GuiError::Storage))
     .await
     .map_err(|e| GuiError::InvalidArgument(format!("Join error: {e}")))??;
     let input_size_hint = stream_len(&source);
+
+    // Guarantee the reader starts at offset 0.
+    //
+    // `stream_len` restores the cursor, but a failed restore (or a non-seekable
+    // `content://` provider that reports success for the end-seek yet refuses
+    // `Start(0)`) would leave the handle at EOF, where EVERY subsequent read
+    // returns 0 bytes and the first `read_exact` fails with
+    // "I/O error: failed to fill whole buffer". Re-open a fresh handle when the
+    // rewind is refused so a non-seekable SAF stream still decrypts.
+    if source.seek(SeekFrom::Start(0)).is_err() {
+        // Non-seekable input: a fresh handle starts at offset 0 by definition.
+        let app_r3 = app.clone();
+        let input_uri3 = req.input.clone();
+        source = spawn_blocking(move || open_readable_handle(&app_r3, &input_uri3).map_err(GuiError::Storage))
+            .await
+            .map_err(|e| GuiError::InvalidArgument(format!("Join error: {e}")))??;
+    }
 
     let mut opts = options;
     opts.input_size_hint = Some(input_size_hint);
@@ -1463,5 +1602,115 @@ mod e2e_tests {
         let reader = fs::File::open(&out).unwrap();
         let res = qenc_core::decrypt_stream(std::io::BufReader::new(reader), &restored, dopts);
         assert!(res.is_err(), "decryption with wrong passphrase must fail");
+    }
+}
+
+/// Regression tests for the v1.0.1 Android decrypt fixes:
+///   1. `stream_len` must never leave a cursor stranded at EOF.
+///   2. `normalize_output_dir` must strip Android's `/storage/emulated/0/.` form.
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use std::fs;
+
+    /// `stream_len` must restore the cursor position so a handle measured for
+    /// progress can still be read from the start. This is the exact Android bug:
+    /// the old implementation left the cursor at EOF, so the first `read_exact`
+    /// failed with "failed to fill whole buffer".
+    #[test]
+    fn stream_len_preserves_cursor_position() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("len.txt");
+        fs::write(&p, b"0123456789").unwrap();
+
+        let mut f = fs::File::open(&p).unwrap();
+        // Partial read first, then measure: the cursor must land back at 4.
+        let mut head = [0u8; 4];
+        f.read_exact(&mut head).unwrap();
+        assert_eq!(f.stream_position().unwrap(), 4);
+        assert_eq!(stream_len(&f), 10);
+        assert_eq!(
+            f.stream_position().unwrap(),
+            4,
+            "stream_len must restore the cursor instead of leaving it at EOF"
+        );
+
+        // Measuring a fresh (offset-0) handle must likewise leave it at 0.
+        let mut f2 = fs::File::open(&p).unwrap();
+        assert_eq!(stream_len(&f2), 10);
+        assert_eq!(f2.stream_position().unwrap(), 0);
+    }
+
+    /// End-to-end proof that `stream_len` + `decrypt_stream` round-trips:
+    /// encrypt -> `stream_len` (measure) -> decrypt from the SAME handle.
+    #[test]
+    fn stream_len_then_decrypt_roundtrip_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("hello.txt"), b"hello qenc 1.0.1").unwrap();
+        let container = tmp.path().join("out.qenc");
+
+        let opts = EncryptOptions {
+            mode: KeyMode::Passphrase,
+            profile: CompressionProfile::Balanced,
+            passphrase: Some("regression passphrase".into()),
+            ..Default::default()
+        };
+        qenc_core::encrypt_stream(std::slice::from_ref(&src), fs::File::create(&container).unwrap(), opts)
+            .unwrap();
+
+        // Simulate the Android decrypt path: open, measure, then decrypt from
+        // the very same handle (which `stream_len` must leave at offset 0).
+        let mut f = fs::File::open(&container).unwrap();
+        let size = stream_len(&f);
+        assert!(size > 0);
+
+        let dopts = DecryptOptions {
+            passphrase: Some("regression passphrase".into()),
+            input_size_hint: Some(size),
+            ..Default::default()
+        };
+        let restored = tmp.path().join("restored");
+        qenc_core::decrypt_stream(&mut f, &restored, dopts)
+            .expect("decrypt must not fail with 'failed to fill whole buffer'");
+
+        assert_eq!(
+            fs::read(restored.join("src").join("hello.txt")).unwrap(),
+            b"hello qenc 1.0.1"
+        );
+    }
+
+    #[test]
+    fn normalize_output_dir_strips_android_storage_root_suffix() {
+        // Android's document picker returns the storage root as `/storage/emulated/0/.`
+        assert_eq!(normalize_output_dir("/storage/emulated/0/."), "/storage/emulated/0");
+        assert_eq!(normalize_output_dir("/storage/emulated/0/."), normalize_output_dir("/storage/emulated/0"));
+        // Repeated `.` components and trailing separators collapse too.
+        assert_eq!(normalize_output_dir("/a/b/./."), "/a/b");
+        assert_eq!(normalize_output_dir("/a/b///"), "/a/b");
+        assert_eq!(normalize_output_dir("."), "/");
+        assert_eq!(normalize_output_dir(""), "");
+        // Windows separators normalize as well.
+        assert_eq!(normalize_output_dir("C:\\Users\\me\\out\\."), "C:/Users/me/out");
+        // A POSIX root must not be mangled.
+        assert_eq!(normalize_output_dir("/"), "/");
+    }
+
+    #[test]
+    fn sanitized_stem_produces_safe_single_component() {
+        assert_eq!(sanitized_stem("archive.qenc"), "archive");
+        assert_eq!(sanitized_stem("my report (1).qenc"), "my_report__1_");
+        // Traversal attempts cannot escape via a directory component: the leading
+        // `../..` is dropped by `file_stem()`, leaving a single safe name.
+        assert_eq!(sanitized_stem("../../etc/passwd"), "passwd");
+        assert_eq!(sanitized_stem("./evil"), "evil");
+        assert_eq!(sanitized_stem(".."), "qenc");
+        assert_eq!(sanitized_stem(""), "qenc");
+        // No path separators survive.
+        for s in ["a/b", "a\\b", "/abs"] {
+            assert!(!sanitized_stem(s).contains('/'), "separator survived in {s}");
+            assert!(!sanitized_stem(s).contains('\\'), "separator survived in {s}");
+        }
     }
 }
