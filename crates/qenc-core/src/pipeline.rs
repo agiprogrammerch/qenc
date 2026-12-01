@@ -1,20 +1,29 @@
 //! Streaming pipeline: TAR -> Zstd compress -> Chunked AEAD Encrypt
 //! and Decrypt -> Decompress -> TAR extract.
 
-use std::io::{Read, Write, Cursor};
-use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Instant, Duration};
-use zstd::stream::{Encoder, Decoder};
 use crate::{
-    Result, QencError, EncryptOptions, DecryptOptions, ProgressEvent, ProgressStage,
-    CompressionProfile, KeyMode, DEFAULT_CHUNK_SIZE, DEFAULT_ARGON2_DESKTOP, VERSION,
-    NamedStreamInput, EncryptStats, ProgressCallback,
-    format::{RawHeader, encode_header, read_full_header, compute_header_hash, build_chunk_aad, build_chunk_nonce, read_chunk_record, write_chunk_record},
-    crypto::{derive_key_argon2id, derive_key_hybrid, recover_key_hybrid, encrypt_chunk, decrypt_chunk, generate_nonce_prefix, load_public_key, load_full_secret_key},
-    archive::{create_tar_stream_counted, pack_named_entries_to_tar, extract_tar_stream, estimate_input_size},
+    archive::{
+        create_tar_stream_counted, estimate_input_size, extract_tar_stream,
+        pack_named_entries_to_tar, pack_relative_named_entries_to_tar,
+    },
+    crypto::{
+        decrypt_chunk, derive_key_argon2id, derive_key_hybrid, encrypt_chunk,
+        generate_nonce_prefix, load_full_secret_key, load_public_key, recover_key_hybrid,
+    },
+    format::{
+        build_chunk_aad, build_chunk_nonce, compute_header_hash, encode_header, read_chunk_record,
+        read_full_header, write_chunk_record, RawHeader,
+    },
+    CompressionProfile, DecryptOptions, EncryptOptions, EncryptStats, KeyMode,
+    NamedRelativeStreamInput, NamedStreamInput, ProgressCallback, ProgressEvent, ProgressStage,
+    QencError, Result, DEFAULT_ARGON2_DESKTOP, DEFAULT_CHUNK_SIZE, VERSION,
 };
+use std::io::{Cursor, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use zstd::stream::{Decoder, Encoder};
 
 const PROGRESS_THROTTLE_MS: u64 = 60; // ~16 updates/sec
 const CHUNK_SIZE: usize = DEFAULT_CHUNK_SIZE as usize;
@@ -24,7 +33,11 @@ fn compute_percent(bytes: u64, total: Option<u64>) -> f64 {
     match total {
         Some(t) if t > 0 => ((bytes as f64 / t as f64) * 100.0).clamp(0.0, 100.0),
         _ => {
-            if bytes == 0 { 0.0 } else { 100.0 }
+            if bytes == 0 {
+                0.0
+            } else {
+                100.0
+            }
         }
     }
 }
@@ -49,8 +62,9 @@ fn derive_master_key(
 ) -> Result<([u8; 32], KeyMode, Vec<u8>)> {
     match mode {
         KeyMode::Passphrase => {
-            let passphrase = passphrase
-                .ok_or(QencError::InvalidArgument("Passphrase required for Passphrase mode".into()))?;
+            let passphrase = passphrase.ok_or(QencError::InvalidArgument(
+                "Passphrase required for Passphrase mode".into(),
+            ))?;
             let params = if original_size > 100_000_000 || mobile_hint {
                 // Mobile params for large files or when running on mobile.
                 crate::DEFAULT_ARGON2_MOBILE
@@ -70,8 +84,9 @@ fn derive_master_key(
             Ok((master_key, KeyMode::Passphrase, key_data))
         }
         KeyMode::HybridPqc => {
-            let pubkey_path = recipient_pubkey_path
-                .ok_or(QencError::InvalidArgument("Recipient public key required for HybridPqc mode".into()))?;
+            let pubkey_path = recipient_pubkey_path.ok_or(QencError::InvalidArgument(
+                "Recipient public key required for HybridPqc mode".into(),
+            ))?;
             let recipient_pub = load_public_key(pubkey_path)?;
             let (master_key, ephemeral_pk, mlkem_ct) = derive_key_hybrid(&recipient_pub)?;
 
@@ -92,11 +107,16 @@ pub fn encrypt_stream<P: AsRef<Path>, W: Write + Send>(
     options: EncryptOptions,
 ) -> Result<()> {
     let start_time = Instant::now();
-    let cancel = options.cancel.clone().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let cancel = options
+        .cancel
+        .clone()
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let progress_cb = options.progress_cb;
 
     // Estimate original size for progress / total display bytes
-    let original_size = options.original_size_hint.unwrap_or_else(|| estimate_input_size(inputs));
+    let original_size = options
+        .original_size_hint
+        .unwrap_or_else(|| estimate_input_size(inputs));
 
     // Emit an immediate KeyDerivation event so the UI shows the KDF stage at 0%.
     if let Some(cb) = &progress_cb {
@@ -115,7 +135,13 @@ pub fn encrypt_stream<P: AsRef<Path>, W: Write + Send>(
     let nonce_prefix = generate_nonce_prefix();
 
     // Determine key mode and derive master key
-    let (master_key, key_mode, key_data) = derive_master_key(options.mode, options.passphrase.as_deref(), options.recipient_pubkey_path.as_deref(), original_size, options.argon2_mobile_hint.unwrap_or(false))?;
+    let (master_key, key_mode, key_data) = derive_master_key(
+        options.mode,
+        options.passphrase.as_deref(),
+        options.recipient_pubkey_path.as_deref(),
+        original_size,
+        options.argon2_mobile_hint.unwrap_or(false),
+    )?;
 
     // Create header
     let header = RawHeader {
@@ -172,7 +198,10 @@ pub fn encrypt_stream<P: AsRef<Path>, W: Write + Send>(
     {
         let mut encoder = Encoder::new(&mut compressed, zstd_level)
             .map_err(|e| QencError::Compression(e.to_string()))?;
-        encoder.multithread(std::thread::available_parallelism().map_or(1, std::num::NonZero::get) as u32)
+        encoder
+            .multithread(
+                std::thread::available_parallelism().map_or(1, std::num::NonZero::get) as u32,
+            )
             .map_err(|e| QencError::Compression(e.to_string()))?;
         encoder.write_all(&tar_buffer)?;
         encoder.finish()?;
@@ -304,7 +333,13 @@ pub fn encrypt_named_streams<W: Write + Send>(
     }
 
     // Derive master key + header key_data.
-    let (master_key, key_mode, key_data) = derive_master_key(options.mode, options.passphrase.as_deref(), options.recipient_pubkey_path.as_deref(), original_size, options.argon2_mobile_hint.unwrap_or(false))?;
+    let (master_key, key_mode, key_data) = derive_master_key(
+        options.mode,
+        options.passphrase.as_deref(),
+        options.recipient_pubkey_path.as_deref(),
+        original_size,
+        options.argon2_mobile_hint.unwrap_or(false),
+    )?;
 
     // Header
     let nonce_prefix = generate_nonce_prefix();
@@ -355,7 +390,10 @@ pub fn encrypt_named_streams<W: Write + Send>(
     {
         let mut encoder = Encoder::new(&mut compressed, zstd_level)
             .map_err(|e| QencError::Compression(e.to_string()))?;
-        encoder.multithread(std::thread::available_parallelism().map_or(1, std::num::NonZero::get) as u32)
+        encoder
+            .multithread(
+                std::thread::available_parallelism().map_or(1, std::num::NonZero::get) as u32,
+            )
             .map_err(|e| QencError::Compression(e.to_string()))?;
         encoder.write_all(&tar_buffer)?;
         encoder.finish()?;
@@ -456,6 +494,198 @@ pub fn encrypt_named_streams<W: Write + Send>(
     })
 }
 
+/// Encrypts named byte streams **preserving their relative subfolder paths**.
+///
+/// Identical pipeline to [`encrypt_named_streams`] (GNU TAR -> Zstd -> 1 MiB
+/// chunked XChaCha20-Poly1305) but for Android SAF recursive folder selection:
+/// each entry carries its archive-relative path so the decrypted output restores
+/// the original directory tree on any platform.
+///
+/// The writer is borrowed so the caller can `flush()` + `sync_all()` afterwards.
+#[allow(clippy::needless_pass_by_value)]
+pub fn encrypt_relative_named_streams<W: Write + Send>(
+    entries: Vec<NamedRelativeStreamInput>,
+    writer: &mut W,
+    options: &EncryptOptions,
+    progress_cb: Option<ProgressCallback>,
+    cancel: Arc<AtomicBool>,
+) -> Result<EncryptStats> {
+    let start_time = Instant::now();
+
+    // Total raw input size across all streams.
+    let original_size: u64 = entries.iter().map(|e| e.size).sum();
+
+    // Immediate KeyDerivation event at 0%.
+    if let Some(cb) = &progress_cb {
+        cb(ProgressEvent {
+            stage: ProgressStage::KeyDerivation,
+            bytes_processed: 0,
+            total_bytes: Some(original_size),
+            output_bytes: 0,
+            elapsed_ms: 0,
+            mb_per_sec: 0.0,
+            percent: 0.0,
+        });
+    }
+
+    // Derive master key + header key_data.
+    let (master_key, key_mode, key_data) = derive_master_key(
+        options.mode,
+        options.passphrase.as_deref(),
+        options.recipient_pubkey_path.as_deref(),
+        original_size,
+        options.argon2_mobile_hint.unwrap_or(false),
+    )?;
+
+    let nonce_prefix = generate_nonce_prefix();
+    let header = RawHeader {
+        version: VERSION,
+        key_mode: key_mode as u8,
+        comp_profile: options.profile as u8,
+        chunk_size: DEFAULT_CHUNK_SIZE,
+        nonce_prefix,
+        original_size,
+        key_data,
+    };
+    let header_bytes = encode_header(&header);
+    writer.write_all(&header_bytes)?;
+    let header_hash = compute_header_hash(&header_bytes);
+    let output_bytes_base = header_bytes.len() as u64;
+    let zstd_level = options.profile.zstd_level();
+
+    // Pack named streams into TAR while counting raw input bytes (Archiving 0..70).
+    let raw_counter = AtomicU64::new(0);
+    let mut tar_buffer = Vec::new();
+    {
+        let mut last_emit = Instant::now();
+        pack_relative_named_entries_to_tar(entries, &mut tar_buffer, &raw_counter, || {
+            if let Some(cb) = &progress_cb {
+                if last_emit.elapsed() >= Duration::from_millis(PROGRESS_THROTTLE_MS) {
+                    let raw = raw_counter.load(Ordering::Relaxed);
+                    let elapsed = start_time.elapsed().as_millis() as u64;
+                    let pct = (compute_percent(raw, Some(original_size)) * 0.7).clamp(0.0, 70.0);
+                    cb(ProgressEvent {
+                        stage: ProgressStage::Archiving,
+                        bytes_processed: raw,
+                        total_bytes: Some(original_size),
+                        output_bytes: output_bytes_base,
+                        elapsed_ms: elapsed,
+                        mb_per_sec: mb_per_sec(raw, elapsed),
+                        percent: pct,
+                    });
+                    last_emit = Instant::now();
+                }
+            }
+        })?;
+    }
+    let raw_packed = raw_counter.load(Ordering::Relaxed);
+
+    // Compress with Zstd
+    let mut compressed = Vec::new();
+    {
+        let mut encoder = Encoder::new(&mut compressed, zstd_level)
+            .map_err(|e| QencError::Compression(e.to_string()))?;
+        encoder
+            .multithread(
+                std::thread::available_parallelism().map_or(1, std::num::NonZero::get) as u32,
+            )
+            .map_err(|e| QencError::Compression(e.to_string()))?;
+        encoder.write_all(&tar_buffer)?;
+        encoder.finish()?;
+    }
+
+    if let Some(cb) = &progress_cb {
+        let elapsed = start_time.elapsed().as_millis() as u64;
+        let pct = (compute_percent(raw_packed, Some(original_size)) * 0.7).clamp(0.0, 70.0);
+        cb(ProgressEvent {
+            stage: ProgressStage::Compressing,
+            bytes_processed: raw_packed,
+            total_bytes: Some(original_size),
+            output_bytes: output_bytes_base,
+            elapsed_ms: elapsed,
+            mb_per_sec: mb_per_sec(raw_packed, elapsed),
+            percent: pct,
+        });
+    }
+
+    // Encrypt chunks (70..100%).
+    let total_compressed = compressed.len().max(1) as u64;
+    let mut offset = 0usize;
+    let mut chunk_index = 0u64;
+    let mut output_bytes = output_bytes_base;
+    let mut last_progress = Instant::now();
+
+    while offset < compressed.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(QencError::Cancelled);
+        }
+
+        let remaining = compressed.len() - offset;
+        let chunk_len = remaining.min(CHUNK_SIZE);
+        let chunk = &compressed[offset..offset + chunk_len];
+        let is_final = offset + chunk_len >= compressed.len();
+        let nonce = build_chunk_nonce(&nonce_prefix, chunk_index);
+        let aad = build_chunk_aad(&header_hash, chunk_index, is_final);
+        let ciphertext = encrypt_chunk(&master_key, &nonce, &aad, chunk)?;
+        write_chunk_record(writer, is_final, &ciphertext)?;
+
+        offset += chunk_len;
+        chunk_index += 1;
+        output_bytes += ciphertext.len() as u64 + 5; // +5 for flag + length
+
+        if let Some(cb) = &progress_cb {
+            if last_progress.elapsed() >= Duration::from_millis(PROGRESS_THROTTLE_MS) {
+                let elapsed = start_time.elapsed().as_millis() as u64;
+                let enc_frac = offset as f64 / total_compressed as f64;
+                let pct = 30.0_f64.mul_add(enc_frac, 70.0).clamp(70.0, 100.0);
+                cb(ProgressEvent {
+                    stage: ProgressStage::Encrypting,
+                    bytes_processed: raw_packed,
+                    total_bytes: Some(original_size),
+                    output_bytes,
+                    elapsed_ms: elapsed,
+                    mb_per_sec: mb_per_sec(raw_packed, elapsed),
+                    percent: pct,
+                });
+                last_progress = Instant::now();
+            }
+        }
+
+        if chunk_index >= (1u64 << 63) {
+            return Err(QencError::ChunkIndexOverflow);
+        }
+    }
+
+    writer.flush()?;
+
+    let elapsed_ms = start_time.elapsed().as_millis() as u64;
+    if let Some(cb) = &progress_cb {
+        cb(ProgressEvent {
+            stage: ProgressStage::Finalizing,
+            bytes_processed: raw_packed,
+            total_bytes: Some(original_size),
+            output_bytes,
+            elapsed_ms,
+            mb_per_sec: mb_per_sec(raw_packed, elapsed_ms),
+            percent: 100.0,
+        });
+    }
+
+    let compression_ratio_percent = if original_size > 0 {
+        output_bytes as f64 / original_size as f64 * 100.0
+    } else {
+        100.0
+    };
+
+    Ok(EncryptStats {
+        original_size,
+        output_size: output_bytes,
+        elapsed_ms,
+        avg_mb_per_sec: mb_per_sec(raw_packed, elapsed_ms),
+        compression_ratio_percent,
+    })
+}
+
 /// Decrypts a .qenc container stream to a directory.
 pub fn decrypt_stream<R: Read + Send, P: AsRef<Path>>(
     mut reader: R,
@@ -463,7 +693,10 @@ pub fn decrypt_stream<R: Read + Send, P: AsRef<Path>>(
     options: DecryptOptions,
 ) -> Result<()> {
     let start_time = Instant::now();
-    let cancel = options.cancel.clone().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let cancel = options
+        .cancel
+        .clone()
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let progress_cb = options.progress_cb;
     let input_total: Option<u64> = options.input_size_hint;
 
@@ -490,13 +723,16 @@ pub fn decrypt_stream<R: Read + Send, P: AsRef<Path>>(
     }
     let key_mode = KeyMode::from_u8(raw_header.key_mode)
         .ok_or(QencError::UnsupportedKeyMode(raw_header.key_mode))?;
-    let _comp_profile = CompressionProfile::from_u8(raw_header.comp_profile)
-        .ok_or(QencError::UnsupportedCompressionProfile(raw_header.comp_profile))?;
+    let _comp_profile = CompressionProfile::from_u8(raw_header.comp_profile).ok_or(
+        QencError::UnsupportedCompressionProfile(raw_header.comp_profile),
+    )?;
 
     // Derive master key
     let master_key = match key_mode {
         KeyMode::Passphrase => {
-            let passphrase = options.passphrase.ok_or(QencError::InvalidArgument("Passphrase required for Passphrase mode".into()))?;
+            let passphrase = options.passphrase.ok_or(QencError::InvalidArgument(
+                "Passphrase required for Passphrase mode".into(),
+            ))?;
 
             // Parse Argon2 params from key_data
             let params = crate::format::parse_argon2_params(&raw_header.key_data)?;
@@ -505,11 +741,15 @@ pub fn decrypt_stream<R: Read + Send, P: AsRef<Path>>(
             derive_key_argon2id(&passphrase, &salt, &params)?
         }
         KeyMode::HybridPqc => {
-            let secret_key_path = options.secret_key_path.ok_or(QencError::InvalidArgument("Secret key required for HybridPqc mode".into()))?;
-            let secret_key = load_full_secret_key(secret_key_path, options.secret_key_passphrase.as_deref())?;
+            let secret_key_path = options.secret_key_path.ok_or(QencError::InvalidArgument(
+                "Secret key required for HybridPqc mode".into(),
+            ))?;
+            let secret_key =
+                load_full_secret_key(secret_key_path, options.secret_key_passphrase.as_deref())?;
 
             // Parse ephemeral PK and ML-KEM ciphertext from key_data
-            let (ephemeral_pk, mlkem_ct) = crate::format::parse_hybrid_key_data(&raw_header.key_data)?;
+            let (ephemeral_pk, mlkem_ct) =
+                crate::format::parse_hybrid_key_data(&raw_header.key_data)?;
 
             recover_key_hybrid(&secret_key, &ephemeral_pk, &mlkem_ct)?
         }
@@ -598,8 +838,8 @@ pub fn decrypt_stream<R: Read + Send, P: AsRef<Path>>(
         });
     }
 
-    let mut decoder = Decoder::new(&compressed_data[..])
-        .map_err(|e| QencError::Decompression(e.to_string()))?;
+    let mut decoder =
+        Decoder::new(&compressed_data[..]).map_err(|e| QencError::Decompression(e.to_string()))?;
     let mut tar_data = Vec::new();
     std::io::copy(&mut decoder, &mut tar_data)
         .map_err(|e| QencError::Decompression(e.to_string()))?;
@@ -640,7 +880,7 @@ pub fn decrypt_stream<R: Read + Send, P: AsRef<Path>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+
     use std::fs;
     use std::fs::File;
     use tempfile::TempDir;
@@ -673,7 +913,10 @@ mod tests {
 
         let extracted = dest.path().join("test.txt");
         assert!(extracted.exists());
-        assert_eq!(fs::read(extracted).unwrap(), b"Hello, QENC! This is a test file.");
+        assert_eq!(
+            fs::read(extracted).unwrap(),
+            b"Hello, QENC! This is a test file."
+        );
     }
 
     #[test]
@@ -703,7 +946,10 @@ mod tests {
         decrypt_stream(File::open(&output).unwrap(), dest.path(), decrypt_options).unwrap();
 
         let extracted = dest.path().join("test.txt");
-        assert_eq!(fs::read(extracted).unwrap(), b"Hello, QENC! Balanced profile test.");
+        assert_eq!(
+            fs::read(extracted).unwrap(),
+            b"Hello, QENC! Balanced profile test."
+        );
     }
 
     #[test]
@@ -733,7 +979,10 @@ mod tests {
         decrypt_stream(File::open(&output).unwrap(), dest.path(), decrypt_options).unwrap();
 
         let extracted = dest.path().join("test.txt");
-        assert_eq!(fs::read(extracted).unwrap(), b"Hello, QENC! Ultra profile test.");
+        assert_eq!(
+            fs::read(extracted).unwrap(),
+            b"Hello, QENC! Ultra profile test."
+        );
     }
 
     #[test]
@@ -764,8 +1013,14 @@ mod tests {
         let dest = TempDir::new().unwrap();
         decrypt_stream(File::open(&output).unwrap(), dest.path(), decrypt_options).unwrap();
 
-        assert_eq!(fs::read(dest.path().join("mydir/file1.txt")).unwrap(), b"File 1 content");
-        assert_eq!(fs::read(dest.path().join("mydir/file2.txt")).unwrap(), b"File 2 content");
+        assert_eq!(
+            fs::read(dest.path().join("mydir/file1.txt")).unwrap(),
+            b"File 1 content"
+        );
+        assert_eq!(
+            fs::read(dest.path().join("mydir/file2.txt")).unwrap(),
+            b"File 2 content"
+        );
     }
 
     #[test]
@@ -895,7 +1150,10 @@ mod tests {
         let dest = TempDir::new().unwrap();
         let result = decrypt_stream(File::open(&output).unwrap(), dest.path(), decrypt_options);
         // Should fail due to AAD mismatch (header hash changed)
-        assert!(matches!(result, Err(QencError::AuthenticationFailed | QencError::IntegrityCheckFailed)));
+        assert!(matches!(
+            result,
+            Err(QencError::AuthenticationFailed | QencError::IntegrityCheckFailed)
+        ));
     }
 
     #[test]
@@ -1035,13 +1293,14 @@ mod tests {
     #[test]
     fn test_malicious_tar_path_traversal() {
         let temp = TempDir::new().unwrap();
-        
+
         // Create a raw tar entry with path traversal (bypasses tar crate validation)
         fn create_raw_tar_entry(path: &str, size: u64, data: &[u8]) -> Vec<u8> {
             let mut block = vec![0u8; 512];
             // Name (100 bytes)
             let path_bytes = path.as_bytes();
-            block[0..path_bytes.len().min(100)].copy_from_slice(&path_bytes[..path_bytes.len().min(100)]);
+            block[0..path_bytes.len().min(100)]
+                .copy_from_slice(&path_bytes[..path_bytes.len().min(100)]);
             // Mode (8 bytes)
             block[100..108].copy_from_slice(b"0000644 ");
             // UID (8 bytes)
@@ -1052,15 +1311,15 @@ mod tests {
             let size_oct = format!("{size:011o}");
             block[124..135].copy_from_slice(size_oct.as_bytes());
             block[135] = 0; // null terminator
-            // Mtime (12 bytes)
+                            // Mtime (12 bytes)
             block[136..147].copy_from_slice(b"00000000000");
             block[147] = 0;
             // Checksum (8 bytes) - placeholder
             block[148..156].copy_from_slice(b"        ");
             // Typeflag (1 byte)
             block[156] = b'0'; // regular file
-            // Linkname (100 bytes) - empty
-            // Magic (6 bytes)
+                               // Linkname (100 bytes) - empty
+                               // Magic (6 bytes)
             block[257..263].copy_from_slice(b"ustar ");
             // Version (2 bytes)
             block[263..265].copy_from_slice(b"00");
@@ -1068,7 +1327,7 @@ mod tests {
             block[265..297].copy_from_slice(b"user                            ");
             // Gname (32 bytes)
             block[297..329].copy_from_slice(b"group                           ");
-            
+
             // Calculate checksum (treat checksum bytes as spaces for calculation)
             let mut checksum = 0u32;
             for (i, &b) in block.iter().enumerate() {
@@ -1082,7 +1341,7 @@ mod tests {
             block[148..154].copy_from_slice(checksum_oct.as_bytes());
             block[154] = b' ';
             block[155] = b'\0';
-            
+
             let mut result = block;
             // Add data, padded to 512 bytes
             result.extend_from_slice(data);
@@ -1115,7 +1374,9 @@ mod tests {
         // Now manually create qenc with this compressed data
         let nonce_prefix = crate::crypto::generate_nonce_prefix();
         let salt = crate::crypto::generate_salt();
-        let master_key = crate::crypto::derive_key_argon2id(passphrase, &salt, &crate::DEFAULT_ARGON2_DESKTOP).unwrap();
+        let master_key =
+            crate::crypto::derive_key_argon2id(passphrase, &salt, &crate::DEFAULT_ARGON2_DESKTOP)
+                .unwrap();
 
         let mut key_data = Vec::new();
         key_data.extend_from_slice(&salt);
@@ -1151,7 +1412,8 @@ mod tests {
             let nonce = crate::format::build_chunk_nonce(&nonce_prefix, chunk_index);
             let aad = crate::format::build_chunk_aad(&header_hash, chunk_index, is_final);
 
-            let ciphertext = crate::crypto::encrypt_chunk(&master_key, &nonce, &aad, chunk).unwrap();
+            let ciphertext =
+                crate::crypto::encrypt_chunk(&master_key, &nonce, &aad, chunk).unwrap();
             crate::format::write_chunk_record(&mut output_file, is_final, &ciphertext).unwrap();
 
             offset += chunk_len;
@@ -1244,7 +1506,8 @@ mod tests {
         let output = temp.path().join("big.qenc");
 
         // --- Encrypt with a recording progress callback ---
-        let events: std::sync::Arc<StdMutex<Vec<ProgressEvent>>> = std::sync::Arc::new(StdMutex::new(Vec::new()));
+        let events: std::sync::Arc<StdMutex<Vec<ProgressEvent>>> =
+            std::sync::Arc::new(StdMutex::new(Vec::new()));
         let events_c = events.clone();
         let enc_options = EncryptOptions {
             mode: KeyMode::Passphrase,
@@ -1258,26 +1521,45 @@ mod tests {
 
         {
             let ev = events.lock().unwrap().clone();
-            assert!(ev.len() >= 3, "encrypt should emit several progress events, got {}", ev.len());
+            assert!(
+                ev.len() >= 3,
+                "encrypt should emit several progress events, got {}",
+                ev.len()
+            );
             assert_eq!(ev[0].stage, ProgressStage::KeyDerivation);
             assert_eq!(ev[0].bytes_processed, 0);
             assert_eq!(ev[0].total_bytes, Some(data.len() as u64));
             let mut last_bytes = 0u64;
             for e in &ev {
                 assert!(e.total_bytes.unwrap() > 0);
-                assert!(e.bytes_processed >= last_bytes, "bytes_processed must be monotonic");
-                assert!((0.0..=100.0).contains(&e.percent), "percent must be 0..=100, got {}", e.percent);
+                assert!(
+                    e.bytes_processed >= last_bytes,
+                    "bytes_processed must be monotonic"
+                );
+                assert!(
+                    (0.0..=100.0).contains(&e.percent),
+                    "percent must be 0..=100, got {}",
+                    e.percent
+                );
                 last_bytes = e.bytes_processed;
             }
             let last = ev.last().unwrap();
             assert_eq!(last.stage, ProgressStage::Finalizing);
-            assert!((last.percent - 100.0).abs() < 1e-9, "final percent must be 100, got {}", last.percent);
-            assert!(ev.iter().any(|e| e.mb_per_sec > 0.0), "at least one event must report mb_per_sec > 0");
+            assert!(
+                (last.percent - 100.0).abs() < 1e-9,
+                "final percent must be 100, got {}",
+                last.percent
+            );
+            assert!(
+                ev.iter().any(|e| e.mb_per_sec > 0.0),
+                "at least one event must report mb_per_sec > 0"
+            );
         }
 
         // --- Decrypt with a recording progress callback ---
         let input_size = std::fs::metadata(&output).unwrap().len();
-        let devents: std::sync::Arc<StdMutex<Vec<ProgressEvent>>> = std::sync::Arc::new(StdMutex::new(Vec::new()));
+        let devents: std::sync::Arc<StdMutex<Vec<ProgressEvent>>> =
+            std::sync::Arc::new(StdMutex::new(Vec::new()));
         let devents_c = devents.clone();
         let restore = temp.path().join("restored");
         let dec_options = DecryptOptions {
@@ -1295,13 +1577,20 @@ mod tests {
 
         {
             let ev = devents.lock().unwrap().clone();
-            assert!(ev.len() >= 3, "decrypt should emit several progress events, got {}", ev.len());
+            assert!(
+                ev.len() >= 3,
+                "decrypt should emit several progress events, got {}",
+                ev.len()
+            );
             assert_eq!(ev[0].stage, ProgressStage::KeyDerivation);
             assert_eq!(ev[0].total_bytes, Some(input_size));
             let mut last_bytes = 0u64;
             for e in &ev {
                 assert!(e.total_bytes.unwrap() > 0);
-                assert!(e.bytes_processed >= last_bytes, "bytes_processed must be monotonic");
+                assert!(
+                    e.bytes_processed >= last_bytes,
+                    "bytes_processed must be monotonic"
+                );
                 assert!((0.0..=100.0).contains(&e.percent));
                 last_bytes = e.bytes_processed;
             }
@@ -1316,7 +1605,11 @@ mod tests {
     }
 
     fn make_stream(name: &str, bytes: Vec<u8>) -> NamedStreamInput {
-        NamedStreamInput { name: name.to_string(), size: bytes.len() as u64, reader: Box::new(Cursor::new(bytes)) }
+        NamedStreamInput {
+            name: name.to_string(),
+            size: bytes.len() as u64,
+            reader: Box::new(Cursor::new(bytes)),
+        }
     }
 
     #[test]
@@ -1339,7 +1632,8 @@ mod tests {
 
         let output = temp.path().join("named.qenc");
 
-        let events: std::sync::Arc<StdMutex<Vec<ProgressEvent>>> = std::sync::Arc::new(StdMutex::new(Vec::new()));
+        let events: std::sync::Arc<StdMutex<Vec<ProgressEvent>>> =
+            std::sync::Arc::new(StdMutex::new(Vec::new()));
         let events_c = events.clone();
         let options = EncryptOptions {
             mode: KeyMode::Passphrase,
@@ -1385,12 +1679,21 @@ mod tests {
         assert_eq!(meta.key_mode, KeyMode::Passphrase);
 
         let restore = temp.path().join("restored");
-        let dopts = DecryptOptions { passphrase: Some("named pass".into()), ..Default::default() };
+        let dopts = DecryptOptions {
+            passphrase: Some("named pass".into()),
+            ..Default::default()
+        };
         decrypt_stream(File::open(&output).unwrap(), &restore, dopts).unwrap();
 
         // Collision de-duplicated; contents preserved.
-        assert_eq!(fs::read(restore.join("report.pdf")).unwrap(), b"first report");
-        assert_eq!(fs::read(restore.join("report (1).pdf")).unwrap(), b"second report");
+        assert_eq!(
+            fs::read(restore.join("report.pdf")).unwrap(),
+            b"first report"
+        );
+        assert_eq!(
+            fs::read(restore.join("report (1).pdf")).unwrap(),
+            b"second report"
+        );
         assert_eq!(fs::read(restore.join("big.bin")).unwrap(), big);
     }
 
@@ -1418,11 +1721,18 @@ mod tests {
             ..Default::default()
         };
         {
-        let mut f = File::create(&output).unwrap();
-        encrypt_named_streams(entries, &mut f, &options, None, Arc::new(AtomicBool::new(false))).unwrap();
-        f.flush().unwrap();
-        f.sync_all().unwrap();
-    }
+            let mut f = File::create(&output).unwrap();
+            encrypt_named_streams(
+                entries,
+                &mut f,
+                &options,
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+            f.flush().unwrap();
+            f.sync_all().unwrap();
+        }
 
         let meta = crate::inspect_header(&mut File::open(&output).unwrap()).unwrap();
         assert_eq!(meta.key_mode, KeyMode::HybridPqc);
@@ -1437,5 +1747,151 @@ mod tests {
 
         assert_eq!(fs::read(restore.join("a.txt")).unwrap(), b"alpha");
         assert_eq!(fs::read(restore.join("b.txt")).unwrap(), vec![7u8; 400_000]);
+    }
+
+    fn make_relative_stream(archive_path: &str, bytes: Vec<u8>) -> NamedRelativeStreamInput {
+        NamedRelativeStreamInput {
+            archive_path: archive_path.to_string(),
+            size: bytes.len() as u64,
+            reader: Box::new(Cursor::new(bytes)),
+        }
+    }
+
+    /// Relative subfolder paths must survive the whole TAR -> Zstd -> AEAD
+    /// pipeline so an encrypted folder restores its exact tree.
+    #[test]
+    fn test_relative_named_streams_preserve_folder_tree() {
+        let temp = TempDir::new().unwrap();
+        let output = temp.path().join("tree.qenc");
+
+        let entries = vec![
+            make_relative_stream("Photos/IMG_0001.jpg", vec![0xAAu8; 3000]),
+            make_relative_stream("Photos/2024/deep/nested/note.txt", b"nested note".to_vec()),
+            make_relative_stream("README.md", b"top level".to_vec()),
+        ];
+
+        let options = EncryptOptions {
+            mode: KeyMode::Passphrase,
+            profile: CompressionProfile::Balanced,
+            passphrase: Some("tree passphrase".into()),
+            ..Default::default()
+        };
+
+        let stats = {
+            let mut f = File::create(&output).unwrap();
+            let s = encrypt_relative_named_streams(
+                entries,
+                &mut f,
+                &options,
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+            f.flush().unwrap();
+            f.sync_all().unwrap();
+            s
+        };
+        assert!(stats.output_size > 0);
+
+        let restore = temp.path().join("restored");
+        let dopts = DecryptOptions {
+            passphrase: Some("tree passphrase".into()),
+            ..Default::default()
+        };
+        decrypt_stream(File::open(&output).unwrap(), &restore, dopts).unwrap();
+
+        assert_eq!(
+            fs::read(restore.join("Photos").join("IMG_0001.jpg")).unwrap(),
+            vec![0xAAu8; 3000]
+        );
+        assert_eq!(
+            fs::read(
+                restore
+                    .join("Photos")
+                    .join("2024")
+                    .join("deep")
+                    .join("nested")
+                    .join("note.txt")
+            )
+            .unwrap(),
+            b"nested note"
+        );
+        assert_eq!(fs::read(restore.join("README.md")).unwrap(), b"top level");
+    }
+
+    /// Traversal and absolute paths must be rejected before anything is written.
+    #[test]
+    fn test_relative_named_streams_reject_traversal() {
+        let temp = TempDir::new().unwrap();
+        let output = temp.path().join("evil.qenc");
+        let options = EncryptOptions {
+            mode: KeyMode::Passphrase,
+            profile: CompressionProfile::Turbo,
+            passphrase: Some("p".into()),
+            ..Default::default()
+        };
+
+        for bad in ["../escape.txt", "/etc/passwd", "a/../../b.txt", ".."] {
+            let mut f = File::create(&output).unwrap();
+            let res = encrypt_relative_named_streams(
+                vec![make_relative_stream(bad, b"x".to_vec())],
+                &mut f,
+                &options,
+                None,
+                Arc::new(AtomicBool::new(false)),
+            );
+            assert!(
+                res.is_err(),
+                "archive path {bad:?} must be rejected, got {res:?}"
+            );
+            let _ = fs::remove_file(&output);
+        }
+    }
+
+    /// Colliding relative paths are de-duplicated, never overwritten.
+    #[test]
+    fn test_relative_named_streams_dedupe_collisions() {
+        let temp = TempDir::new().unwrap();
+        let output = temp.path().join("dupe.qenc");
+        let entries = vec![
+            make_relative_stream("dir/a.txt", b"first".to_vec()),
+            make_relative_stream("dir/a.txt", b"second".to_vec()),
+        ];
+        let options = EncryptOptions {
+            mode: KeyMode::Passphrase,
+            profile: CompressionProfile::Turbo,
+            passphrase: Some("p".into()),
+            ..Default::default()
+        };
+        let mut f = File::create(&output).unwrap();
+        encrypt_relative_named_streams(
+            entries,
+            &mut f,
+            &options,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        f.flush().unwrap();
+
+        let restore = temp.path().join("restored");
+        decrypt_stream(
+            File::open(&output).unwrap(),
+            &restore,
+            DecryptOptions {
+                passphrase: Some("p".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read(restore.join("dir").join("a.txt")).unwrap(),
+            b"first"
+        );
+        assert_eq!(
+            fs::read(restore.join("dir").join("a (1).txt")).unwrap(),
+            b"second"
+        );
     }
 }

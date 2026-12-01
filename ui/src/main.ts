@@ -88,6 +88,8 @@ const els = {
   // Encrypt
   encryptDropZone: document.getElementById('encryptDropZone') as HTMLElement,
   encryptFileList: document.getElementById('encryptFileList') as HTMLElement,
+  addFolderRow: document.getElementById('addFolderRow') as HTMLElement,
+  btnAddFolder: document.getElementById('btnAddFolder') as HTMLButtonElement,
   profileRadios: document.querySelectorAll('input[name="profile"]') as NodeListOf<HTMLInputElement>,
   modeRadios: document.querySelectorAll('input[name="mode"]') as NodeListOf<HTMLInputElement>,
   passphraseFields: document.getElementById('passphraseFields') as HTMLElement,
@@ -337,7 +339,7 @@ function renderEncryptFileList(): void {
       </svg>
       <div class="file-info">
         <span class="file-name">${file.name}</span>
-        <span class="file-size">${formatBytes(file.size)}${file.isDirectory ? ' (folder)' : ''}</span>
+        <span class="file-size">${formatBytes(file.size)}${file.isDirectory ? ` (folder, ${file.fileCount ?? 0} files)` : ''}</span>
       </div>
       <button class="file-remove" aria-label="Remove ${file.name}" data-index="${index}">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -370,6 +372,7 @@ async function addFilesToEncrypt(paths: string[]): Promise<void> {
         name: info.name,
         size: info.sizeBytes ?? 0,
         isDirectory: info.isDir ?? false,
+        fileCount: info.isDir ? (info.fileCount ?? 0) : undefined,
       });
     }
     renderEncryptFileList();
@@ -377,6 +380,20 @@ async function addFilesToEncrypt(paths: string[]): Promise<void> {
     console.error('Failed to inspect input paths:', err);
     showToast({ type: 'error', title: 'Failed to add files', message: String(err) });
   }
+}
+
+// --- Android SAF Folder (recursive) ---
+async function addAndroidFolder(): Promise<void> {
+  let token: string | null = null;
+  try {
+    token = await invoke<string | null>('pick_android_folder');
+  } catch (err) {
+    console.error('Android folder picker failed:', err);
+    showToast({ type: 'error', title: 'Folder Selection Failed', message: String(err) });
+    return;
+  }
+  if (!token) return; // user cancelled
+  await addFilesToEncrypt([token]);
 }
 
 // --- Decrypt File Handling ---
@@ -494,6 +511,13 @@ function setupDropZoneClickHandlers(): void {
       await addFilesToEncrypt(paths);
     }
   });
+
+  // Android: add a whole folder (recursively, subfolders preserved).
+  if (els.btnAddFolder) {
+    els.btnAddFolder.addEventListener('click', async () => {
+      if (state.isMobile) await addAndroidFolder();
+    });
+  }
 
   // Decrypt drop zone - click to select .qenc file
   els.decryptDropZone.addEventListener('click', async () => {
@@ -904,6 +928,8 @@ function applyMobileCopy(): void {
     if (text) text.textContent = 'Tap to Select Files';
     if (hint) hint.textContent = 'Photos, documents and more';
   }
+  // Android has no drag & drop, so surface the SAF folder picker explicitly.
+  if (els.addFolderRow) els.addFolderRow.hidden = false;
   const decZone = document.getElementById('decryptDropZone');
   if (decZone) {
     const text = decZone.querySelector('.drop-text');

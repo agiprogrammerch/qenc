@@ -102,6 +102,8 @@ export interface Toast {
 }
 
 export interface FileItem {
+  /** Recursive file count (folders only); undefined for single files. */
+  fileCount?: number;
   path: string;
   name: string;
   size: number;

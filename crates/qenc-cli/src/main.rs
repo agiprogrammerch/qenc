@@ -10,23 +10,27 @@
     clippy::items_after_statements,
     clippy::manual_let_else,
     clippy::option_if_let_else,
-    clippy::multiple_crate_versions,
+    clippy::multiple_crate_versions
 )]
 
+use clap::{Parser, Subcommand, ValueEnum};
+use humantime::format_duration;
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use qenc_core::{
+    decrypt_stream, encrypt_stream, inspect_header, CompressionProfile, DecryptOptions,
+    EncryptOptions, KeyMode, ProgressEvent, ProgressStage,
+};
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::PathBuf;
 use std::time::Instant;
-use clap::{Parser, Subcommand, ValueEnum};
-use indicatif::{ProgressBar, ProgressStyle, MultiProgress};
-use humantime::format_duration;
-use qenc_core::{
-    encrypt_stream, decrypt_stream, inspect_header,
-    EncryptOptions, DecryptOptions, CompressionProfile, KeyMode, ProgressEvent, ProgressStage,
-};
 
 #[derive(Parser)]
-#[command(name = "qenc", version, about = "Post-Quantum Encrypted Container (.qenc)")]
+#[command(
+    name = "qenc",
+    version,
+    about = "Post-Quantum Encrypted Container (.qenc)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -168,7 +172,16 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Encrypt { inputs, output, mode, profile, pubkey, passphrase, passphrase_file, progress } => {
+        Commands::Encrypt {
+            inputs,
+            output,
+            mode,
+            profile,
+            pubkey,
+            passphrase,
+            passphrase_file,
+            progress,
+        } => {
             let passphrase = get_passphrase(passphrase, passphrase_file)?;
             let mode: KeyMode = mode.into();
             let profile: CompressionProfile = profile.into();
@@ -190,19 +203,35 @@ fn main() -> anyhow::Result<()> {
                 profile,
                 passphrase,
                 recipient_pubkey_path: pubkey.map(|p| p.to_string_lossy().into()),
-                progress_cb: if progress { Some(Box::new(create_progress_callback())) } else { None },
+                progress_cb: if progress {
+                    Some(Box::new(create_progress_callback()))
+                } else {
+                    None
+                },
                 cancel: None,
                 original_size_hint: None,
                 argon2_mobile_hint: None,
             };
 
-            println!("Encrypting {} item(s) to {}...", inputs.len(), output.display());
+            println!(
+                "Encrypting {} item(s) to {}...",
+                inputs.len(),
+                output.display()
+            );
             let start = Instant::now();
             encrypt_stream(&inputs, BufWriter::new(File::create(&output)?), options)?;
             println!("Done in {}", format_duration(start.elapsed()));
         }
 
-        Commands::Decrypt { input, output, seckey, passphrase, passphrase_file, seckey_passphrase, progress } => {
+        Commands::Decrypt {
+            input,
+            output,
+            seckey,
+            passphrase,
+            passphrase_file,
+            seckey_passphrase,
+            progress,
+        } => {
             let passphrase = get_passphrase(passphrase, passphrase_file)?;
 
             if !input.exists() {
@@ -215,7 +244,11 @@ fn main() -> anyhow::Result<()> {
                 passphrase,
                 secret_key_path: seckey.map(|p| p.to_string_lossy().into()),
                 secret_key_passphrase: seckey_passphrase,
-                progress_cb: if progress { Some(Box::new(create_progress_callback())) } else { None },
+                progress_cb: if progress {
+                    Some(Box::new(create_progress_callback()))
+                } else {
+                    None
+                },
                 cancel: None,
                 input_size_hint,
             };
@@ -262,7 +295,10 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        Commands::Bench { size_mb, iterations } => {
+        Commands::Bench {
+            size_mb,
+            iterations,
+        } => {
             run_benchmark(size_mb, iterations)?;
         }
     }
@@ -270,14 +306,19 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn get_passphrase(passphrase: Option<String>, passphrase_file: Option<PathBuf>) -> anyhow::Result<Option<String>> {
+fn get_passphrase(
+    passphrase: Option<String>,
+    passphrase_file: Option<PathBuf>,
+) -> anyhow::Result<Option<String>> {
     match (passphrase, passphrase_file) {
         (Some(p), None) => Ok(Some(p)),
         (None, Some(f)) => {
             let content = std::fs::read_to_string(f)?;
             Ok(Some(content.lines().next().unwrap_or("").to_string()))
         }
-        (Some(_), Some(_)) => anyhow::bail!("Cannot specify both --passphrase and --passphrase-file"),
+        (Some(_), Some(_)) => {
+            anyhow::bail!("Cannot specify both --passphrase and --passphrase-file")
+        }
         (None, None) => Ok(None),
     }
 }
@@ -315,12 +356,24 @@ fn print_metadata(metadata: &qenc_core::QencMetadata) {
     println!("Version:           {}", metadata.version);
     println!("Key Mode:          {:?}", metadata.key_mode);
     println!("Compression:       {:?}", metadata.compression_profile);
-    println!("Chunk Size:        {} bytes ({} MiB)", metadata.chunk_size, metadata.chunk_size / 1_048_576);
-    println!("Original Size:     {} bytes ({:.2} MiB)", metadata.original_size, metadata.original_size as f64 / 1_048_576.0);
+    println!(
+        "Chunk Size:        {} bytes ({} MiB)",
+        metadata.chunk_size,
+        metadata.chunk_size / 1_048_576
+    );
+    println!(
+        "Original Size:     {} bytes ({:.2} MiB)",
+        metadata.original_size,
+        metadata.original_size as f64 / 1_048_576.0
+    );
 
     if let Some(params) = &metadata.argon2_params {
         println!("Argon2id Params:");
-        println!("  Memory Cost:     {} KiB ({:.1} MiB)", params.m_cost_kib, f64::from(params.m_cost_kib) / 1024.0);
+        println!(
+            "  Memory Cost:     {} KiB ({:.1} MiB)",
+            params.m_cost_kib,
+            f64::from(params.m_cost_kib) / 1024.0
+        );
         println!("  Time Cost:       {}", params.t_cost);
         println!("  Parallelism:     {}", params.p_cost);
     }
@@ -377,7 +430,11 @@ fn run_benchmark(size_mb: usize, iterations: usize) -> anyhow::Result<()> {
                 passphrase: Some("benchmark passphrase".into()),
                 ..Default::default()
             };
-            encrypt_stream(&[&input_file], BufWriter::new(File::create(&output_file)?), options)?;
+            encrypt_stream(
+                &[&input_file],
+                BufWriter::new(File::create(&output_file)?),
+                options,
+            )?;
             let encrypt_time = start.elapsed();
             encrypt_times.push(encrypt_time);
 
@@ -390,7 +447,11 @@ fn run_benchmark(size_mb: usize, iterations: usize) -> anyhow::Result<()> {
                 passphrase: Some("benchmark passphrase".into()),
                 ..Default::default()
             };
-            decrypt_stream(BufReader::new(File::open(&output_file)?), &decrypt_dir, decrypt_options)?;
+            decrypt_stream(
+                BufReader::new(File::open(&output_file)?),
+                &decrypt_dir,
+                decrypt_options,
+            )?;
             let decrypt_time = start.elapsed();
             decrypt_times.push(decrypt_time);
 
@@ -398,7 +459,9 @@ fn run_benchmark(size_mb: usize, iterations: usize) -> anyhow::Result<()> {
             let extracted = decrypt_dir.join("bench.bin");
             assert_eq!(fs::read(extracted)?, data);
 
-            println!("  Iteration {}: enc={:.2}s dec={:.2}s ratio={:.2}%", i + 1,
+            println!(
+                "  Iteration {}: enc={:.2}s dec={:.2}s ratio={:.2}%",
+                i + 1,
                 encrypt_time.as_secs_f64(),
                 decrypt_time.as_secs_f64(),
                 compressed_size as f64 / test_data_size as f64 * 100.0

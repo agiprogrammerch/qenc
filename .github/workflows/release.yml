@@ -12,9 +12,9 @@ on:
         default: true
         type: boolean
       release_tag:
-        description: 'Release tag to build/publish (default v1.0.1). Leave blank to test without publishing.'
+        description: 'Release tag to build/publish (default v1.0.2). Leave blank to test without publishing.'
         required: false
-        default: 'v1.0.1'
+        default: 'v1.0.2'
         type: string
 
 permissions:

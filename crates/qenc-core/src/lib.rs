@@ -14,7 +14,7 @@
     clippy::items_after_statements,
     clippy::manual_let_else,
     clippy::option_if_let_else,
-    clippy::multiple_crate_versions,
+    clippy::multiple_crate_versions
 )]
 
 pub mod archive;
@@ -24,8 +24,8 @@ pub mod pipeline;
 
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Compression profile for the streaming Zstd encoder.
@@ -41,7 +41,6 @@ pub enum CompressionProfile {
     /// Zstd level 19 - maximum compression ratio, slower
     Ultra = 3,
 }
-
 
 impl CompressionProfile {
     /// Returns the Zstd compression level for this profile.
@@ -139,7 +138,6 @@ pub struct DecryptOptions {
     /// Size of the .qenc input in bytes (if known), for linear progress 0%->100%
     pub input_size_hint: Option<u64>,
 }
-
 
 /// Progress event for streaming operations.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -325,6 +323,18 @@ pub struct NamedStreamInput {
     pub reader: Box<dyn std::io::Read + Send>,
 }
 
+/// A named byte stream that keeps its full relative archive path (Android SAF
+/// recursive folder encryption, where the subfolder tree must be restored).
+pub struct NamedRelativeStreamInput {
+    /// Archive-relative path, separators normalized to `/`
+    /// (e.g. `Photos/2024/img.jpg`). Sanitized + de-duplicated by the packer.
+    pub archive_path: String,
+    /// Exact byte length of the stream, used for the TAR header + progress.
+    pub size: u64,
+    /// The readable byte source.
+    pub reader: Box<dyn std::io::Read + Send>,
+}
+
 /// Summary statistics returned by [`encrypt_named_streams`].
 #[derive(Debug, Clone, Default)]
 pub struct EncryptStats {
@@ -407,6 +417,21 @@ pub fn encrypt_named_streams<W: Write + Send>(
     cancel: Arc<AtomicBool>,
 ) -> Result<EncryptStats> {
     pipeline::encrypt_named_streams(entries, writer, options, progress_cb, cancel)
+}
+
+/// Encrypts named byte streams **preserving their relative subfolder paths**.
+///
+/// This is the path used for Android SAF recursive folder selection: the caller
+/// supplies `<RootFolder>/subdir/photo.jpg` for every nested file and the
+/// resulting `.qenc` restores the exact original tree on every platform.
+pub fn encrypt_relative_named_streams<W: Write + Send>(
+    entries: Vec<NamedRelativeStreamInput>,
+    writer: &mut W,
+    options: &EncryptOptions,
+    progress_cb: Option<ProgressCallback>,
+    cancel: Arc<AtomicBool>,
+) -> Result<EncryptStats> {
+    pipeline::encrypt_relative_named_streams(entries, writer, options, progress_cb, cancel)
 }
 
 /// Decrypt a .qenc container to a directory using paths.

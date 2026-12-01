@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="description" content="QENC - Post-Quantum Encrypted Container" />
   <title>QENC</title>
-  <script type="module" crossorigin src="/assets/index-BiZ_Qbrc.js"></script>
-  <link rel="stylesheet" crossorigin href="/assets/index-UN7PPGKE.css">
+  <script type="module" crossorigin src="/assets/index-DeFXst0J.js"></script>
+  <link rel="stylesheet" crossorigin href="/assets/index-DEVpHnd5.css">
 </head>
 <body>
   <div class="app">
@@ -57,6 +57,14 @@
           </svg>
           <p class="drop-text">Drag & drop files or folders here</p>
           <p class="drop-hint">or click to browse</p>
+        </div>
+
+        <!-- Android-only: SAF folder picker. Hidden on desktop, where drag & drop
+             and the file picker already handle folders. -->
+        <div class="add-folder-row" id="addFolderRow" hidden>
+          <button type="button" class="btn btn-secondary btn-block" id="btnAddFolder">
+            Add Folder (with subfolders)
+          </button>
         </div>
 
         <div class="file-list" id="encryptFileList" aria-live="polite"></div>

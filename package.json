@@ -1,6 +1,6 @@
 {
   "name": "qenc-gui",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Post-Quantum Encrypted Container Desktop GUI",
   "type": "module",
   "scripts": {

@@ -58,6 +58,14 @@
           <p class="drop-hint">or click to browse</p>
         </div>
 
+        <!-- Android-only: SAF folder picker. Hidden on desktop, where drag & drop
+             and the file picker already handle folders. -->
+        <div class="add-folder-row" id="addFolderRow" hidden>
+          <button type="button" class="btn btn-secondary btn-block" id="btnAddFolder">
+            Add Folder (with subfolders)
+          </button>
+        </div>
+
         <div class="file-list" id="encryptFileList" aria-live="polite"></div>
 
         <div class="card">

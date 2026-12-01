@@ -1,29 +1,32 @@
 //! Cryptographic operations: Argon2id, Hybrid X25519 + ML-KEM-1024, HKDF-SHA256, XChaCha20-Poly1305.
 
-use std::fs::File;
-use std::io::{Read, Write};
-use std::path::Path;
-use argon2::{Argon2, Algorithm, Version, Params};
+use crate::{QencError, Result, DEFAULT_ARGON2_DESKTOP, HKDF_INFO};
+use argon2::{Algorithm, Argon2, Params, Version};
+use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use chacha20poly1305::{
     aead::{Aead, AeadCore, KeyInit as AeadKeyInit, OsRng, Payload},
     XChaCha20Poly1305, XNonce,
 };
-use x25519_dalek::{PublicKey as X25519PublicKey};
-use curve25519_dalek::scalar::Scalar as Curve25519Scalar;
 use curve25519_dalek::montgomery::MontgomeryPoint;
-use hmac::{Hmac, Mac, digest::KeyInit as DigestKeyInit};
-use sha2::{Sha256};
-use fips203::ml_kem_1024::{EncapsKey as MlKemEncapsKey, DecapsKey as MlKemDecapsKey, CipherText as MlKemCipherText, KG as MlKemKG};
-use fips203::traits::{SerDes, Encaps, Decaps, KeyGen};
-use rand_core::{RngCore, OsRng as RandOsRng};
+use curve25519_dalek::scalar::Scalar as Curve25519Scalar;
+use fips203::ml_kem_1024::{
+    CipherText as MlKemCipherText, DecapsKey as MlKemDecapsKey, EncapsKey as MlKemEncapsKey,
+    KG as MlKemKG,
+};
+use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
+use hmac::{digest::KeyInit as DigestKeyInit, Hmac, Mac};
+use rand_core::{OsRng as RandOsRng, RngCore};
+use sha2::Sha256;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::Path;
+use x25519_dalek::PublicKey as X25519PublicKey;
 use zeroize::{Zeroize, ZeroizeOnDrop};
-use byteorder::{ReadBytesExt, WriteBytesExt, LittleEndian};
-use crate::{Result, QencError, HKDF_INFO, DEFAULT_ARGON2_DESKTOP};
 
 /// Clamps a 32-byte scalar for X25519 (RFC 7748).
 /// Clears bits 0,1,2; clears bit 255; sets bit 254.
 const fn clamp_x25519_scalar(scalar: &mut [u8; 32]) {
-    scalar[0] &= 0b1111_1000;  // Clear bits 0,1,2
+    scalar[0] &= 0b1111_1000; // Clear bits 0,1,2
     scalar[31] &= 0b0111_1111; // Clear bit 255
     scalar[31] |= 0b0100_0000; // Set bit 254
 }
@@ -111,12 +114,12 @@ impl HybridSecretKey {
         let mut pk_bytes = [0u8; 32];
         pk_bytes.copy_from_slice(ephemeral_pk.as_bytes());
         let ephemeral_point = MontgomeryPoint(pk_bytes);
-        
+
         // Compute shared secret using curve25519-dalek's mul_clamped
         // This computes static_secret * ephemeral_point
         // The secret is already clamped during key generation
         let shared_point = ephemeral_point.mul_clamped(self.x25519);
-        
+
         // The shared secret is the u-coordinate of the resulting point
         let mut shared_bytes = [0u8; 32];
         shared_bytes.copy_from_slice(&shared_point.0);
@@ -217,18 +220,19 @@ pub fn generate_full_hybrid_keypair() -> Result<(HybridPublicKey, HybridSecretKe
 }
 
 /// Derives master key from passphrase using Argon2id.
-pub fn derive_key_argon2id(passphrase: &str, salt: &[u8; 16], params: &crate::Argon2Params) -> Result<[u8; 32]> {
-    let argon2_params = Params::new(
-        params.m_cost_kib,
-        params.t_cost,
-        params.p_cost,
-        Some(32),
-    ).map_err(|e| QencError::Crypto(format!("Invalid Argon2 params: {e}")))?;
+pub fn derive_key_argon2id(
+    passphrase: &str,
+    salt: &[u8; 16],
+    params: &crate::Argon2Params,
+) -> Result<[u8; 32]> {
+    let argon2_params = Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(32))
+        .map_err(|e| QencError::Crypto(format!("Invalid Argon2 params: {e}")))?;
 
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon2_params);
 
     let mut output = [0u8; 32];
-    argon2.hash_password_into(passphrase.as_bytes(), salt, &mut output)
+    argon2
+        .hash_password_into(passphrase.as_bytes(), salt, &mut output)
         .map_err(|e| QencError::Argon2(e.to_string()))?;
 
     Ok(output)
@@ -253,7 +257,8 @@ pub fn derive_key_hybrid(
     // ML-KEM-1024 encapsulation
     let ml_kem_encaps_key = recipient_pub.ml_kem_encaps_key();
     // Note: fips203 returns (shared_secret, ciphertext) for encaps
-    let (ml_kem_shared, ciphertext) = ml_kem_encaps_key.try_encaps_with_rng(&mut RandOsRng)
+    let (ml_kem_shared, ciphertext) = ml_kem_encaps_key
+        .try_encaps_with_rng(&mut RandOsRng)
         .map_err(|e| QencError::MlKem(e.to_string()))?;
 
     // Combine via HKDF-SHA256
@@ -262,7 +267,12 @@ pub fn derive_key_hybrid(
     let mut ikm = Vec::with_capacity(32 + 32);
     ikm.extend_from_slice(&x25519_shared);
     ikm.extend_from_slice(ml_kem_shared.into_bytes().as_slice());
-    hkdf_sha256(Some(ephemeral_public.as_bytes()), HKDF_INFO, &ikm, &mut master_key)?;
+    hkdf_sha256(
+        Some(ephemeral_public.as_bytes()),
+        HKDF_INFO,
+        &ikm,
+        &mut master_key,
+    )?;
 
     let mut ciphertext_bytes = [0u8; 1568];
     ciphertext_bytes.copy_from_slice(&ciphertext.into_bytes());
@@ -284,7 +294,8 @@ pub fn recover_key_hybrid(
     let ml_kem_decaps_key = recipient_sec.ml_kem_decaps_key();
     let ciphertext = MlKemCipherText::try_from_bytes(*mlkem_ciphertext)
         .map_err(|_| QencError::MlKem("Invalid ML-KEM ciphertext".into()))?;
-    let ml_kem_shared = ml_kem_decaps_key.try_decaps(&ciphertext)
+    let ml_kem_shared = ml_kem_decaps_key
+        .try_decaps(&ciphertext)
         .map_err(|e| QencError::MlKem(e.to_string()))?;
 
     // Combine via HKDF-SHA256
@@ -306,7 +317,14 @@ pub fn encrypt_chunk(
 ) -> Result<Vec<u8>> {
     let cipher = XChaCha20Poly1305::new(key.into());
     let nonce = XNonce::from_slice(nonce);
-    let ciphertext = cipher.encrypt(nonce, Payload { msg: plaintext, aad })
+    let ciphertext = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
         .map_err(|_| QencError::Crypto("Encryption failed".into()))?;
     Ok(ciphertext)
 }
@@ -320,7 +338,14 @@ pub fn decrypt_chunk(
 ) -> Result<Vec<u8>> {
     let cipher = XChaCha20Poly1305::new(key.into());
     let nonce = XNonce::from_slice(nonce);
-    let plaintext = cipher.decrypt(nonce, Payload { msg: ciphertext, aad })
+    let plaintext = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
         .map_err(|_| QencError::AuthenticationFailed)?;
     Ok(plaintext)
 }
@@ -362,7 +387,8 @@ pub fn save_secret_key<P: AsRef<Path>>(
 
         let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
         let cipher = XChaCha20Poly1305::new(&key.into());
-        let ciphertext = cipher.encrypt(&nonce, secret_key.as_ref())
+        let ciphertext = cipher
+            .encrypt(&nonce, secret_key.as_ref())
             .map_err(|_| QencError::Crypto("Secret key encryption failed".into()))?;
 
         // Write: version(1) || salt(16) || nonce(24) || ciphertext_len(4) || ciphertext
@@ -394,7 +420,9 @@ pub fn load_secret_key<P: AsRef<Path>>(path: P, passphrase: Option<&str>) -> Res
         Ok(key)
     } else if version[0] == 1 {
         // Encrypted
-        let pass = passphrase.ok_or(QencError::InvalidSecretKey("Secret key is encrypted, passphrase required".into()))?;
+        let pass = passphrase.ok_or(QencError::InvalidSecretKey(
+            "Secret key is encrypted, passphrase required".into(),
+        ))?;
 
         let mut salt = [0u8; 16];
         file.read_exact(&mut salt)?;
@@ -410,18 +438,24 @@ pub fn load_secret_key<P: AsRef<Path>>(path: P, passphrase: Option<&str>) -> Res
         let key = derive_key_argon2id(pass, &salt, &params)?;
 
         let cipher = XChaCha20Poly1305::new(&key.into());
-        let plaintext = cipher.decrypt((&nonce).into(), ciphertext.as_ref())
+        let plaintext = cipher
+            .decrypt((&nonce).into(), ciphertext.as_ref())
             .map_err(|_| QencError::AuthenticationFailed)?;
 
         if plaintext.len() != 64 {
-            return Err(QencError::InvalidSecretKey("Decrypted secret key has invalid length".into()));
+            return Err(QencError::InvalidSecretKey(
+                "Decrypted secret key has invalid length".into(),
+            ));
         }
 
         let mut result = [0u8; 64];
         result.copy_from_slice(&plaintext);
         Ok(result)
     } else {
-        Err(QencError::InvalidSecretKey(format!("Unknown secret key format version: {}", version[0])))
+        Err(QencError::InvalidSecretKey(format!(
+            "Unknown secret key format version: {}",
+            version[0]
+        )))
     }
 }
 
@@ -442,7 +476,8 @@ pub fn save_full_secret_key<P: AsRef<Path>>(
 
         let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
         let cipher = XChaCha20Poly1305::new(&key.into());
-        let ciphertext = cipher.encrypt(&nonce, bytes.as_ref())
+        let ciphertext = cipher
+            .encrypt(&nonce, bytes.as_ref())
             .map_err(|_| QencError::Crypto("Secret key encryption failed".into()))?;
 
         file.write_all(&[1u8])?;
@@ -460,7 +495,10 @@ pub fn save_full_secret_key<P: AsRef<Path>>(
 }
 
 /// Loads a full `HybridSecretKey` (3200 bytes) from a file.
-pub fn load_full_secret_key<P: AsRef<Path>>(path: P, passphrase: Option<&str>) -> Result<HybridSecretKey> {
+pub fn load_full_secret_key<P: AsRef<Path>>(
+    path: P,
+    passphrase: Option<&str>,
+) -> Result<HybridSecretKey> {
     let mut file = File::open(path)?;
     let mut version = [0u8; 1];
     file.read_exact(&mut version)?;
@@ -470,7 +508,9 @@ pub fn load_full_secret_key<P: AsRef<Path>>(path: P, passphrase: Option<&str>) -
         file.read_exact(&mut bytes)?;
         Ok(HybridSecretKey::from_bytes(&bytes))
     } else if version[0] == 1 {
-        let pass = passphrase.ok_or(QencError::InvalidSecretKey("Secret key is encrypted, passphrase required".into()))?;
+        let pass = passphrase.ok_or(QencError::InvalidSecretKey(
+            "Secret key is encrypted, passphrase required".into(),
+        ))?;
 
         let mut salt = [0u8; 16];
         file.read_exact(&mut salt)?;
@@ -486,18 +526,24 @@ pub fn load_full_secret_key<P: AsRef<Path>>(path: P, passphrase: Option<&str>) -
         let key = derive_key_argon2id(pass, &salt, &params)?;
 
         let cipher = XChaCha20Poly1305::new(&key.into());
-        let plaintext = cipher.decrypt((&nonce).into(), ciphertext.as_ref())
+        let plaintext = cipher
+            .decrypt((&nonce).into(), ciphertext.as_ref())
             .map_err(|_| QencError::AuthenticationFailed)?;
 
         if plaintext.len() != 3200 {
-            return Err(QencError::InvalidSecretKey("Decrypted secret key has invalid length".into()));
+            return Err(QencError::InvalidSecretKey(
+                "Decrypted secret key has invalid length".into(),
+            ));
         }
 
         let mut bytes = [0u8; 3200];
         bytes.copy_from_slice(&plaintext);
         Ok(HybridSecretKey::from_bytes(&bytes))
     } else {
-        Err(QencError::InvalidSecretKey(format!("Unknown secret key format version: {}", version[0])))
+        Err(QencError::InvalidSecretKey(format!(
+            "Unknown secret key format version: {}",
+            version[0]
+        )))
     }
 }
 

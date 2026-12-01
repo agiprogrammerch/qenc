@@ -1,12 +1,11 @@
 //! Binary header serialization, parsing, and validation for .qenc format.
 
-use std::io::{Read, Write, Cursor};
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
-use sha2::{Sha256, Digest};
 use crate::{
-    Result, QencError, QencMetadata, KeyMode, CompressionProfile, Argon2Params,
-    MAGIC, VERSION,
+    Argon2Params, CompressionProfile, KeyMode, QencError, QencMetadata, Result, MAGIC, VERSION,
 };
+use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use sha2::{Digest, Sha256};
+use std::io::{Cursor, Read, Write};
 
 /// Raw header structure for serialization.
 #[derive(Debug, Clone)]
@@ -111,7 +110,9 @@ pub fn decode_header(bytes: &[u8]) -> Result<RawHeader> {
 /// Parses Argon2 parameters from `key_data` in Passphrase mode.
 pub fn parse_argon2_params(key_data: &[u8]) -> Result<Argon2Params> {
     if key_data.len() != 16 + 4 + 4 + 4 {
-        return Err(QencError::InvalidHeader("Invalid Argon2 params length".into()));
+        return Err(QencError::InvalidHeader(
+            "Invalid Argon2 params length".into(),
+        ));
     }
     let mut cursor = Cursor::new(&key_data[16..]);
     let m_cost_kib = cursor.read_u32::<LittleEndian>()?;
@@ -120,28 +121,38 @@ pub fn parse_argon2_params(key_data: &[u8]) -> Result<Argon2Params> {
 
     // DoS protection: reject excessive parameters
     if m_cost_kib > crate::MAX_ARGON2_M_COST_KIB {
-        return Err(QencError::InvalidHeader(
-            format!("Argon2 memory cost {} KiB exceeds maximum {}", m_cost_kib, crate::MAX_ARGON2_M_COST_KIB),
-        ));
+        return Err(QencError::InvalidHeader(format!(
+            "Argon2 memory cost {} KiB exceeds maximum {}",
+            m_cost_kib,
+            crate::MAX_ARGON2_M_COST_KIB
+        )));
     }
     if t_cost > crate::MAX_ARGON2_T_COST {
-        return Err(QencError::InvalidHeader(
-            format!("Argon2 time cost {} exceeds maximum {}", t_cost, crate::MAX_ARGON2_T_COST),
-        ));
+        return Err(QencError::InvalidHeader(format!(
+            "Argon2 time cost {} exceeds maximum {}",
+            t_cost,
+            crate::MAX_ARGON2_T_COST
+        )));
     }
     if p_cost == 0 || p_cost > 16 {
-        return Err(QencError::InvalidHeader(
-            format!("Argon2 parallelism {p_cost} invalid"),
-        ));
+        return Err(QencError::InvalidHeader(format!(
+            "Argon2 parallelism {p_cost} invalid"
+        )));
     }
 
-    Ok(Argon2Params { m_cost_kib, t_cost, p_cost })
+    Ok(Argon2Params {
+        m_cost_kib,
+        t_cost,
+        p_cost,
+    })
 }
 
 /// Parses Hybrid PQC key data.
 pub fn parse_hybrid_key_data(key_data: &[u8]) -> Result<([u8; 32], [u8; 1568])> {
     if key_data.len() != 32 + 1568 {
-        return Err(QencError::InvalidHeader("Invalid Hybrid PQC key data length".into()));
+        return Err(QencError::InvalidHeader(
+            "Invalid Hybrid PQC key data length".into(),
+        ));
     }
     let mut ephemeral_pk = [0u8; 32];
     ephemeral_pk.copy_from_slice(&key_data[0..32]);
@@ -192,10 +203,12 @@ pub fn inspect_header<R: Read>(reader: &mut R) -> Result<QencMetadata> {
     }
 
     let key_mode = reader.read_u8()?;
-    let key_mode_enum = KeyMode::from_u8(key_mode).ok_or(QencError::UnsupportedKeyMode(key_mode))?;
+    let key_mode_enum =
+        KeyMode::from_u8(key_mode).ok_or(QencError::UnsupportedKeyMode(key_mode))?;
 
     let comp_profile = reader.read_u8()?;
-    let comp_profile_enum = CompressionProfile::from_u8(comp_profile).ok_or(QencError::UnsupportedCompressionProfile(comp_profile))?;
+    let comp_profile_enum = CompressionProfile::from_u8(comp_profile)
+        .ok_or(QencError::UnsupportedCompressionProfile(comp_profile))?;
 
     let chunk_size = reader.read_u32::<LittleEndian>()?;
     if chunk_size == 0 || chunk_size > 16_777_216 {
@@ -315,7 +328,10 @@ pub fn read_chunk_record<R: Read>(reader: &mut R) -> Result<Option<ChunkRecord>>
 
     let is_final = flag[0] == 1;
     if flag[0] > 1 {
-        return Err(QencError::InvalidHeader(format!("Invalid chunk flag: {}", flag[0])));
+        return Err(QencError::InvalidHeader(format!(
+            "Invalid chunk flag: {}",
+            flag[0]
+        )));
     }
 
     let ciphertext_len = match reader.read_u32::<LittleEndian>() {
@@ -329,7 +345,9 @@ pub fn read_chunk_record<R: Read>(reader: &mut R) -> Result<Option<ChunkRecord>>
     };
     // Ciphertext includes 16-byte Poly1305 tag
     if ciphertext_len < 16 {
-        return Err(QencError::InvalidHeader("Ciphertext too short for AEAD tag".into()));
+        return Err(QencError::InvalidHeader(
+            "Ciphertext too short for AEAD tag".into(),
+        ));
     }
 
     let mut ciphertext = vec![0u8; ciphertext_len];
@@ -337,17 +355,25 @@ pub fn read_chunk_record<R: Read>(reader: &mut R) -> Result<Option<ChunkRecord>>
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
             return Err(QencError::InvalidFormat(
-                "Truncated container: unexpected end of stream while reading encrypted chunk".into(),
+                "Truncated container: unexpected end of stream while reading encrypted chunk"
+                    .into(),
             ));
         }
         Err(e) => return Err(e.into()),
     }
 
-    Ok(Some(ChunkRecord { is_final, ciphertext }))
+    Ok(Some(ChunkRecord {
+        is_final,
+        ciphertext,
+    }))
 }
 
 /// Writes a chunk record to the stream.
-pub fn write_chunk_record<W: Write>(writer: &mut W, is_final: bool, ciphertext: &[u8]) -> Result<()> {
+pub fn write_chunk_record<W: Write>(
+    writer: &mut W,
+    is_final: bool,
+    ciphertext: &[u8],
+) -> Result<()> {
     writer.write_u8(u8::from(is_final))?;
     writer.write_u32::<LittleEndian>(ciphertext.len() as u32)?;
     writer.write_all(ciphertext)?;
@@ -357,14 +383,16 @@ pub fn write_chunk_record<W: Write>(writer: &mut W, is_final: bool, ciphertext: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DEFAULT_CHUNK_SIZE, DEFAULT_ARGON2_DESKTOP};
+    use crate::{DEFAULT_ARGON2_DESKTOP, DEFAULT_CHUNK_SIZE};
 
     #[test]
     fn test_header_roundtrip_passphrase() {
         let params = DEFAULT_ARGON2_DESKTOP;
         let mut key_data = Vec::new();
         key_data.extend_from_slice(&[0u8; 16]); // salt placeholder
-        key_data.write_u32::<LittleEndian>(params.m_cost_kib).unwrap();
+        key_data
+            .write_u32::<LittleEndian>(params.m_cost_kib)
+            .unwrap();
         key_data.write_u32::<LittleEndian>(params.t_cost).unwrap();
         key_data.write_u32::<LittleEndian>(params.p_cost).unwrap();
 
@@ -427,7 +455,10 @@ mod tests {
             key_data: vec![0u8; 28],
         });
         bad_header[0] = b'X'; // Corrupt magic
-        assert!(matches!(decode_header(&bad_header), Err(QencError::InvalidMagic)));
+        assert!(matches!(
+            decode_header(&bad_header),
+            Err(QencError::InvalidMagic)
+        ));
     }
 
     #[test]
@@ -441,7 +472,10 @@ mod tests {
             original_size: 0,
             key_data: vec![0u8; 28],
         });
-        assert!(matches!(decode_header(&bad_header), Err(QencError::UnsupportedVersion(99))));
+        assert!(matches!(
+            decode_header(&bad_header),
+            Err(QencError::UnsupportedVersion(99))
+        ));
     }
 
     #[test]
@@ -455,7 +489,10 @@ mod tests {
             original_size: 0,
             key_data: vec![0u8; 28],
         });
-        assert!(matches!(decode_header(&bad_header), Err(QencError::UnsupportedKeyMode(99))));
+        assert!(matches!(
+            decode_header(&bad_header),
+            Err(QencError::UnsupportedKeyMode(99))
+        ));
     }
 
     #[test]
@@ -469,7 +506,10 @@ mod tests {
             original_size: 0,
             key_data: vec![0u8; 28],
         });
-        assert!(matches!(decode_header(&bad_header), Err(QencError::UnsupportedCompressionProfile(99))));
+        assert!(matches!(
+            decode_header(&bad_header),
+            Err(QencError::UnsupportedCompressionProfile(99))
+        ));
     }
 
     #[test]
@@ -497,10 +537,16 @@ mod tests {
     #[test]
     fn test_argon2_params_validation() {
         // Valid desktop params
-        let params = Argon2Params { m_cost_kib: 131_072, t_cost: 3, p_cost: 2 };
+        let params = Argon2Params {
+            m_cost_kib: 131_072,
+            t_cost: 3,
+            p_cost: 2,
+        };
         let mut key_data = Vec::new();
         key_data.extend_from_slice(&[0u8; 16]);
-        key_data.write_u32::<LittleEndian>(params.m_cost_kib).unwrap();
+        key_data
+            .write_u32::<LittleEndian>(params.m_cost_kib)
+            .unwrap();
         key_data.write_u32::<LittleEndian>(params.t_cost).unwrap();
         key_data.write_u32::<LittleEndian>(params.p_cost).unwrap();
         assert!(parse_argon2_params(&key_data).is_ok());
@@ -511,7 +557,10 @@ mod tests {
         bad_key_data.write_u32::<LittleEndian>(600_000).unwrap();
         bad_key_data.write_u32::<LittleEndian>(3).unwrap();
         bad_key_data.write_u32::<LittleEndian>(2).unwrap();
-        assert!(matches!(parse_argon2_params(&bad_key_data), Err(QencError::InvalidHeader(_))));
+        assert!(matches!(
+            parse_argon2_params(&bad_key_data),
+            Err(QencError::InvalidHeader(_))
+        ));
 
         // Excessive time cost
         let mut bad_key_data = Vec::new();
@@ -519,7 +568,10 @@ mod tests {
         bad_key_data.write_u32::<LittleEndian>(131_072).unwrap();
         bad_key_data.write_u32::<LittleEndian>(20).unwrap();
         bad_key_data.write_u32::<LittleEndian>(2).unwrap();
-        assert!(matches!(parse_argon2_params(&bad_key_data), Err(QencError::InvalidHeader(_))));
+        assert!(matches!(
+            parse_argon2_params(&bad_key_data),
+            Err(QencError::InvalidHeader(_))
+        ));
 
         // Zero parallelism
         let mut bad_key_data = Vec::new();
@@ -527,6 +579,9 @@ mod tests {
         bad_key_data.write_u32::<LittleEndian>(131_072).unwrap();
         bad_key_data.write_u32::<LittleEndian>(3).unwrap();
         bad_key_data.write_u32::<LittleEndian>(0).unwrap();
-        assert!(matches!(parse_argon2_params(&bad_key_data), Err(QencError::InvalidHeader(_))));
+        assert!(matches!(
+            parse_argon2_params(&bad_key_data),
+            Err(QencError::InvalidHeader(_))
+        ));
     }
 }

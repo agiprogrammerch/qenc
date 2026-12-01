@@ -333,6 +333,14 @@ body {
   color: var(--text-muted);
 }
 
+/* Android-only Add Folder row (revealed by applyMobileCopy) */
+.add-folder-row {
+  margin-top: var(--spacing-sm);
+}
+.add-folder-row[hidden] {
+  display: none;
+}
+
 /* File List */
 .file-list {
   margin-top: var(--spacing-md);

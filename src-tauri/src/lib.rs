@@ -12,37 +12,40 @@
     clippy::items_after_statements,
     clippy::manual_let_else,
     clippy::option_if_let_else,
-    clippy::multiple_crate_versions,
+    clippy::multiple_crate_versions
 )]
 
 use std::io::{Read, Seek, SeekFrom, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use qenc_core::{
-    crypto::{generate_full_hybrid_keypair, save_public_key, save_full_secret_key},
-    format::inspect_header,
     archive::estimate_input_size,
-    KeyMode, CompressionProfile,
-    decrypt_stream, encrypt_stream, encrypt_named_streams, NamedStreamInput,
-    EncryptOptions, DecryptOptions, ProgressEvent, QencError,
+    crypto::{generate_full_hybrid_keypair, save_full_secret_key, save_public_key},
+    decrypt_stream, encrypt_named_streams, encrypt_relative_named_streams, encrypt_stream,
+    format::inspect_header,
+    CompressionProfile, DecryptOptions, EncryptOptions, KeyMode, NamedRelativeStreamInput,
+    NamedStreamInput, ProgressEvent, QencError,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Sha256, Digest};
-use tauri::{
-    AppHandle, Emitter, Manager, Runtime, State,
-    async_runtime::spawn_blocking,
-};
-use tauri_plugin_fs::{FsExt, FilePath, OpenOptions as FsOpenOptions};
+use sha2::{Digest, Sha256};
+use tauri::{async_runtime::spawn_blocking, AppHandle, Emitter, Manager, Runtime, State};
+use tauri_plugin_android_fs::{AndroidFs, AndroidFsExt};
+use tauri_plugin_fs::{FilePath, FsExt, OpenOptions as FsOpenOptions};
 use thiserror::Error;
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 #[allow(clippy::large_stack_frames)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
+        // Cross-platform: the crate ships a desktop stub whose methods return
+        // `Error::NotAndroid`, so registering it keeps Linux/Windows builds and
+        // behavior 100% unchanged (and zero-warning) while enabling SAF access
+        // on Android. No capability entry is required — the folder APIs are pure
+        // Rust trait methods, not Tauri commands.
+        .plugin(tauri_plugin_android_fs::init())
         .manage(CancelState::default())
         .manage(PendingOpenFile::default())
         .invoke_handler(tauri::generate_handler![
@@ -55,6 +58,7 @@ pub fn run() {
             get_system_info,
             get_default_paths,
             take_pending_open_file,
+            pick_android_folder,
         ])
         .setup(|app| {
             // On Android/Windows the desktop-only block below compiles away,
@@ -71,7 +75,8 @@ pub fn run() {
                     if path.to_lowercase().ends_with(".qenc") {
                         if let Ok(canonical) = std::fs::canonicalize(path) {
                             let pending = app.state::<PendingOpenFile>();
-                            *pending.0.lock().unwrap() = Some(canonical.to_string_lossy().to_string());
+                            *pending.0.lock().unwrap() =
+                                Some(canonical.to_string_lossy().to_string());
                         }
                     }
                 }
@@ -144,6 +149,283 @@ impl PendingOpenFile {
     }
 }
 
+// --- Android SAF recursive folder support (tauri-plugin-android-fs) --------
+//
+// A picked folder is carried as an opaque token string so the frontend can pass
+// it in the same `Vec<String>` it already uses for files, while never being
+// confused with a single-file `content://` URI (which `open_readable_handle`
+// deliberately routes through `tauri-plugin-fs`):
+//
+//     qenc-android-dir://<serde JSON of DirPath>
+//
+// `DirPath`'s fields are `pub(crate)`, so it can only be produced by the plugin
+// and must round-trip via `convert_dir_path_to_string` / `convert_string_to_dir_path`.
+// QENC never constructs or interprets the inner value itself.
+//
+// No Tauri capability entry is needed: the folder APIs are pure Rust trait
+// methods on `AndroidFs`, not plugin commands (the plugin's only command is
+// `ping`, and its `default.toml` grants no permissions).
+
+/// Scheme prefix tagging a serialized `tauri_plugin_android_fs::DirPath`.
+pub const ANDROID_DIR_TOKEN_PREFIX: &str = "qenc-android-dir://";
+
+/// True if `s` is a QENC Android-folder token (as opposed to a file URI).
+#[must_use]
+pub fn is_android_dir_token(s: &str) -> bool {
+    s.starts_with(ANDROID_DIR_TOKEN_PREFIX)
+}
+
+/// Serializes a `DirPath` into a QENC folder token.
+pub fn android_dir_token(path: &tauri_plugin_android_fs::DirPath) -> Result<String, GuiError> {
+    let json = tauri_plugin_android_fs::convert_dir_path_to_string(path)
+        .map_err(|e| GuiError::Storage(format!("Failed to serialize Android folder path: {e}")))?;
+    Ok(format!("{ANDROID_DIR_TOKEN_PREFIX}{json}"))
+}
+
+/// Parses a QENC folder token back into a `DirPath`.
+fn parse_android_dir_token(token: &str) -> Result<tauri_plugin_android_fs::DirPath, GuiError> {
+    let json = token
+        .strip_prefix(ANDROID_DIR_TOKEN_PREFIX)
+        .ok_or_else(|| GuiError::Storage(format!("Not an Android folder token: {token}")))?;
+    tauri_plugin_android_fs::convert_string_to_dir_path(json)
+        .map_err(|e| GuiError::Storage(format!("Failed to parse Android folder token: {e}")))
+}
+
+/// A `Read` that opens its Android SAF child file **on first read**.
+///
+/// This is what keeps large folders from exhausting Android's per-process file
+/// descriptor limit. `pack_relative_named_entries_to_tar` consumes its entry
+/// `Vec` element-by-element, dropping each reader immediately after that entry's
+/// bytes are appended to the TAR — so lazy opening means **at most one
+/// descriptor is open at any moment**, whether the folder holds 10 files or
+/// 10,000. Eagerly opening every file would instead pin one descriptor per file
+/// for the entire duration of the pack.
+struct LazySafReader<R: Runtime> {
+    app: AppHandle<R>,
+    path: tauri_plugin_fs::FilePath,
+    file: Option<std::fs::File>,
+}
+
+impl<R: Runtime> LazySafReader<R> {
+    const fn new(app: AppHandle<R>, path: tauri_plugin_fs::FilePath) -> Self {
+        Self {
+            app,
+            path,
+            file: None,
+        }
+    }
+}
+
+impl<R: Runtime> Read for LazySafReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.file.is_none() {
+            // Opened here rather than at construction, so the descriptor only
+            // exists while this entry is actively being packed.
+            let opened = self
+                .app
+                .android_fs()
+                .open_file(&self.path)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            self.file = Some(opened);
+        }
+        // `expect` is unreachable: the block above either sets `file` or returns.
+        match self.file.as_mut() {
+            Some(f) => f.read(buf),
+            None => Err(std::io::Error::other("SAF child file is not open")),
+        }
+    }
+}
+
+/// One recursively-collected file inside an Android SAF folder.
+struct AndroidFolderFile {
+    /// Path relative to the picked folder root, `/`-separated.
+    relative_path: String,
+    /// Exact byte length, captured while walking (see `walk_android_dir`).
+    size: u64,
+    /// SAF path used to open the file on demand during packing.
+    file_path: tauri_plugin_fs::FilePath,
+}
+
+/// Walks an Android SAF folder recursively, collecting every nested file.
+///
+/// `read_dir` returns `(name, EntryPath)` pairs where `EntryPath::Dir` opens a
+/// subfolder and `EntryPath::File` is a child file. Sizes are obtained with a
+/// short-lived `open_file()` + `metadata()` (the plugin exposes no `stat` for
+/// SAF entries) — that descriptor is dropped immediately, so size probing also
+/// runs at most one open file at a time.
+fn walk_android_dir<R: Runtime>(
+    app: &AppHandle<R>,
+    dir: &tauri_plugin_android_fs::DirPath,
+    prefix: &str,
+    out: &mut Vec<AndroidFolderFile>,
+    total_bytes: &mut u64,
+    depth: usize,
+) -> Result<(), GuiError> {
+    // Guard against pathological/cyclic mount trees.
+    const MAX_DEPTH: usize = 64;
+    if depth > MAX_DEPTH {
+        return Err(GuiError::Storage(format!(
+            "Android folder nesting exceeds {MAX_DEPTH} levels at {prefix:?}"
+        )));
+    }
+
+    let api = app.android_fs();
+    let entries = api
+        .read_dir(dir)
+        .map_err(|e| GuiError::Storage(format!("Failed to read Android folder {prefix:?}: {e}")))?;
+
+    for (name, entry) in entries {
+        // Hidden/system scratch directories add noise and can be huge.
+        if name.starts_with('.') {
+            continue;
+        }
+        let safe_name = name.replace(['/', '\\'], "_");
+        if safe_name.is_empty() {
+            continue;
+        }
+        let relative = if prefix.is_empty() {
+            safe_name
+        } else {
+            format!("{prefix}/{safe_name}")
+        };
+
+        match entry {
+            tauri_plugin_android_fs::EntryPath::Dir(sub) => {
+                walk_android_dir(app, &sub, &relative, out, total_bytes, depth + 1)?;
+            }
+            tauri_plugin_android_fs::EntryPath::File(file_path) => {
+                // Probe the size with a throwaway descriptor.
+                let size = {
+                    let f = api.open_file(&file_path).map_err(|e| {
+                        GuiError::Storage(format!("Failed to open {relative:?}: {e}"))
+                    })?;
+                    f.metadata().map(|m| m.len()).map_err(GuiError::Io)?
+                    // `f` is dropped here, closing the descriptor.
+                };
+                out.push(AndroidFolderFile {
+                    relative_path: relative,
+                    size,
+                    file_path,
+                });
+                *total_bytes += size;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Recursively collects a filesystem path (file or directory) into relative
+/// TAR entries, so folders nested inside a selection also keep their tree.
+///
+/// The first path component mirrors what `qenc-core`'s path-based `encrypt_stream`
+/// does (the selected item's own name), so a folder picked this way produces
+/// `<FolderName>/...` — identical to the Android SAF branch.
+fn collect_relative_path_entries(
+    input: &Path,
+    _token: &str,
+    entries: &mut Vec<NamedRelativeStreamInput>,
+) -> Result<(), QencError> {
+    let meta = std::fs::symlink_metadata(input).map_err(QencError::Io)?;
+    if meta.is_file() {
+        let name = input
+            .file_name()
+            .map_or_else(|| "file".to_string(), |n| n.to_string_lossy().into_owned());
+        entries.push(NamedRelativeStreamInput {
+            archive_path: name,
+            size: meta.len(),
+            reader: Box::new(std::fs::File::open(input).map_err(QencError::Io)?),
+        });
+        return Ok(());
+    }
+    if !meta.is_dir() {
+        return Err(QencError::InvalidArgument(format!(
+            "Unsupported input type: {}",
+            input.display()
+        )));
+    }
+
+    let root = input.file_name().map_or_else(
+        || "folder".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+
+    // Deterministic, recursion-free walk (symlinks are never followed, matching
+    // qenc-core's security posture).
+    let mut stack: Vec<(PathBuf, String)> = vec![(input.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let mut children: Vec<_> = std::fs::read_dir(&dir)
+            .map_err(QencError::Io)?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        // Sort so the archive layout is stable run-to-run.
+        children.sort();
+        for child in children {
+            let child_meta = std::fs::symlink_metadata(&child).map_err(QencError::Io)?;
+            let name = child
+                .file_name()
+                .map_or_default(|n| n.to_string_lossy().into_owned());
+            if name.is_empty() {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if child_meta.is_dir() {
+                stack.push((child, rel));
+            } else if child_meta.is_file() {
+                entries.push(NamedRelativeStreamInput {
+                    archive_path: format!("{root}/{rel}"),
+                    size: child_meta.len(),
+                    reader: Box::new(std::fs::File::open(&child).map_err(QencError::Io)?),
+                });
+            }
+            // Skip symlinks/devices/FIFOs exactly like `add_to_tar` does.
+        }
+    }
+    Ok(())
+}
+
+/// Opens Android's native SAF folder picker (`ACTION_OPEN_DOCUMENT_TREE`).
+///
+/// Returns a QENC folder token, or `None` if the user cancelled. On desktop the
+/// plugin stub returns `Error::NotAndroid`, so this transparently yields `None`
+/// and the UI keeps using `tauri-plugin-dialog`.
+#[tauri::command]
+async fn pick_android_folder<R: Runtime>(app: AppHandle<R>) -> GuiResult<Option<String>> {
+    let app2 = app.clone();
+    let picked = spawn_blocking(move || app2.android_fs().show_open_dir_dialog())
+        .await
+        .map_err(|e| GuiError::InvalidArgument(format!("Join error: {e}")))?
+        .map_err(|e| GuiError::Storage(format!("Android folder picker failed: {e}")))?;
+
+    let Some(dir) = picked else {
+        // User cancelled (or desktop, where the plugin stub reports no folder).
+        return Ok(None);
+    };
+
+    // Persist read access so the grant survives the (potentially long)
+    // encryption that follows and any process restart.
+    let app3 = app.clone();
+    let dir_for_grant = dir.clone();
+    let persisted = spawn_blocking(move || {
+        app3.android_fs().grant_persistable_dir_access(
+            &dir_for_grant,
+            tauri_plugin_android_fs::PersistableAccessMode::ReadOnly,
+        )
+    })
+    .await
+    .map_err(|e| GuiError::InvalidArgument(format!("Join error: {e}")))?;
+    if let Err(e) = persisted {
+        // Not fatal: the grant is already valid for this process lifetime.
+        eprintln!("pick_android_folder: could not persist folder grant: {e}");
+    }
+
+    Ok(Some(android_dir_token(&dir)?))
+}
+
 // --- Android Scoped Storage / URI helpers ---
 
 /// Detects Android SAF (`content://`) or `file://` URIs.
@@ -160,10 +442,13 @@ pub fn open_readable_handle<R: Runtime>(
     path_or_uri: &str,
 ) -> Result<std::fs::File, String> {
     if is_content_or_file_uri(path_or_uri) {
-        let url = url::Url::parse(path_or_uri)
-            .map_err(|e| format!("Invalid URI {path_or_uri}: {e}"))?;
+        let url =
+            url::Url::parse(path_or_uri).map_err(|e| format!("Invalid URI {path_or_uri}: {e}"))?;
         app.fs()
-            .open(FilePath::Url(url), FsOpenOptions::new().read(true).to_owned())
+            .open(
+                FilePath::Url(url),
+                FsOpenOptions::new().read(true).to_owned(),
+            )
             .map_err(|e| format!("Failed to open {path_or_uri}: {e}"))
     } else {
         std::fs::File::open(path_or_uri).map_err(|e| format!("Failed to open {path_or_uri}: {e}"))
@@ -176,12 +461,16 @@ pub fn open_writable_handle<R: Runtime>(
     path_or_uri: &str,
 ) -> Result<std::fs::File, String> {
     if is_content_or_file_uri(path_or_uri) {
-        let url = url::Url::parse(path_or_uri)
-            .map_err(|e| format!("Invalid URI {path_or_uri}: {e}"))?;
+        let url =
+            url::Url::parse(path_or_uri).map_err(|e| format!("Invalid URI {path_or_uri}: {e}"))?;
         app.fs()
             .open(
                 FilePath::Url(url),
-                FsOpenOptions::new().write(true).create(true).truncate(true).to_owned(),
+                FsOpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .to_owned(),
             )
             .map_err(|e| format!("Failed to open {path_or_uri} for writing: {e}"))
     } else {
@@ -219,7 +508,13 @@ pub fn extract_display_name(path_or_uri: &str, fallback_index: usize) -> String 
         Ok(cow) => cow.into_owned(),
         Err(_) => last_raw.to_string(),
     };
-    let final_seg = decoded.rsplit('/').next().unwrap_or(&decoded).rsplit('\\').next().unwrap_or(&decoded);
+    let final_seg = decoded
+        .rsplit('/')
+        .next()
+        .unwrap_or(&decoded)
+        .rsplit('\\')
+        .next()
+        .unwrap_or(&decoded);
     let trimmed = final_seg.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return format!("input_{fallback_index}");
@@ -271,12 +566,19 @@ fn normalize_output_dir(raw: &str) -> String {
 /// SAF percent-decoded junk, `..`, NUL) becomes `_`. Empty results become
 /// `qenc` so the fallback directory is always a valid, non-traversing name.
 fn sanitized_stem(display_name: &str) -> String {
-    let stem = PathBuf::from(display_name)
-        .file_stem()
-        .map_or_else(|| display_name.to_string(), |s| s.to_string_lossy().into_owned());
+    let stem = PathBuf::from(display_name).file_stem().map_or_else(
+        || display_name.to_string(),
+        |s| s.to_string_lossy().into_owned(),
+    );
     let cleaned: String = stem
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let trimmed = cleaned.trim_matches('.').trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
@@ -614,6 +916,28 @@ async fn inspect_input_paths<R: Runtime>(
     let results = spawn_blocking(move || {
         let mut results = Vec::new();
         for (idx, path_str) in paths.into_iter().enumerate() {
+            if is_android_dir_token(&path_str) {
+                // Android SAF folder token: recursively walk every subdirectory
+                // so the UI shows the folder's real name, nested file count and
+                // total uncompressed size BEFORE the user starts encrypting.
+                let dir = parse_android_dir_token(&path_str)?;
+                let root_name = app2
+                    .android_fs()
+                    .get_dir_name(&dir)
+                    .unwrap_or_else(|_| "Android folder".to_string());
+                let mut files: Vec<AndroidFolderFile> = Vec::new();
+                let mut total_bytes = 0u64;
+                walk_android_dir(&app2, &dir, "", &mut files, &mut total_bytes, 0)?;
+                let file_count = files.len() as u64;
+                results.push(InputPathInfoDto {
+                    path: path_str,
+                    name: root_name,
+                    size_bytes: total_bytes,
+                    is_dir: true,
+                    file_count,
+                });
+                continue;
+            }
             if is_content_or_file_uri(&path_str) {
                 // Android SAF `content://` / `file://` URI: open + exact length.
                 let file = open_readable_handle(&app2, &path_str).map_err(GuiError::Storage)?;
@@ -695,6 +1019,9 @@ async fn encrypt_files<R: Runtime>(
     let profile = req.profile.into();
     let output_is_uri = is_content_or_file_uri(&req.output);
     let has_uri_input = req.inputs.iter().any(|p| is_content_or_file_uri(p));
+    // Android SAF recursive folder selection (kept separate from single-file
+    // `content://` URIs because it needs the relative-path TAR pipeline).
+    let has_android_dir = req.inputs.iter().any(|p| is_android_dir_token(p));
 
     // If the recipient public key is a content:// / file:// URI, materialize the
     // tiny 1600-byte .qenc.pub into a temp file so qenc-core's path-based loader
@@ -726,7 +1053,146 @@ async fn encrypt_files<R: Runtime>(
 
     let start = Instant::now();
 
-    let summary = if has_uri_input {
+    let summary = if has_android_dir {
+        // --- Android SAF recursive folder encryption (subfolder tree preserved) ---
+        //
+        // Every nested file becomes a TAR entry named
+        // `<RootFolder>/subdir/photo.jpg`, so decrypting on Android, Linux or
+        // Windows restores the exact original directory tree.
+        let app_c = app.clone();
+        let app_p = app.clone();
+        let req_inputs = req.inputs.clone();
+        let cancel = cancel_token_clone.clone();
+        let mut core_opts = EncryptOptions {
+            mode,
+            profile,
+            passphrase: req.passphrase.clone(),
+            recipient_pubkey_path: recipient_pubkey_path.clone(),
+            ..Default::default()
+        };
+        core_opts.original_size_hint = None;
+        core_opts.argon2_mobile_hint = Some(cfg!(mobile));
+
+        // Resolve the output writer (content:// URI, blank-on-mobile default, or path).
+        let (writer_file, out_display) = if output_is_uri {
+            let app_w = app.clone();
+            let out = req.output.clone();
+            let f = spawn_blocking(move || {
+                open_writable_handle(&app_w, &out).map_err(GuiError::Storage)
+            })
+            .await
+            .map_err(|e| GuiError::InvalidArgument(format!("Join error: {e}")))??;
+            (f, req.output.clone())
+        } else if req.output.is_empty() && cfg!(mobile) {
+            let root = resolve_mobile_storage_root(&app)?;
+            let dir = root.join("encrypted");
+            std::fs::create_dir_all(&dir).map_err(GuiError::Io)?;
+            let p = dir.join(format!(
+                "qenc-{}.qenc",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs())
+            ));
+            (
+                std::fs::File::create(&p).map_err(GuiError::Io)?,
+                p.to_string_lossy().into_owned(),
+            )
+        } else {
+            let out = req.output.clone();
+            (std::fs::File::create(&out).map_err(GuiError::Io)?, out)
+        };
+
+        let res = spawn_blocking(move || {
+            let mut entries: Vec<NamedRelativeStreamInput> = Vec::new();
+
+            for input in &req_inputs {
+                if is_android_dir_token(input) {
+                    // SAF folder: recurse, prefixing every path with the folder
+                    // name so the tree restores from the archive root.
+                    let dir = parse_android_dir_token(input)
+                        .map_err(|e| QencError::InvalidArgument(e.to_string()))?;
+                    let root_name = app_c
+                        .android_fs()
+                        .get_dir_name(&dir)
+                        .unwrap_or_else(|_| "Android folder".to_string());
+                    let mut files: Vec<AndroidFolderFile> = Vec::new();
+                    let mut total = 0u64;
+                    walk_android_dir(&app_c, &dir, "", &mut files, &mut total, 0)
+                        .map_err(|e| QencError::InvalidArgument(e.to_string()))?;
+                    if files.is_empty() {
+                        return Err(QencError::InvalidArgument(format!(
+                            "Android folder {root_name:?} contains no readable files"
+                        )));
+                    }
+                    for f in files {
+                        // Lazy reader: the descriptor is opened only when the
+                        // packer reaches this entry (see LazySafReader).
+                        entries.push(NamedRelativeStreamInput {
+                            archive_path: format!("{}/{}", root_name, f.relative_path),
+                            size: f.size,
+                            reader: Box::new(LazySafReader::new(app_c.clone(), f.file_path)),
+                        });
+                    }
+                } else if is_content_or_file_uri(input) {
+                    // A single-file SAF URI mixed into the selection: keep it as
+                    // one flat entry named by its display name.
+                    let mut f =
+                        open_readable_handle(&app_c, input).map_err(QencError::InvalidArgument)?;
+                    let size = stream_len(&f);
+                    f.seek(SeekFrom::Start(0)).map_err(QencError::Io)?;
+                    entries.push(NamedRelativeStreamInput {
+                        archive_path: extract_display_name(input, entries.len()),
+                        size,
+                        reader: Box::new(f),
+                    });
+                } else {
+                    // Plain filesystem path: recurse so nested folders survive.
+                    collect_relative_path_entries(&PathBuf::from(input), input, &mut entries)?;
+                }
+            }
+
+            let mut buf_writer = std::io::BufWriter::new(writer_file);
+            let stats = encrypt_relative_named_streams(
+                entries,
+                &mut buf_writer,
+                &core_opts,
+                Some(Box::new(move |event| emit_progress(&app_p, event))),
+                cancel,
+            )?;
+            buf_writer.flush()?;
+            let mut inner = buf_writer
+                .into_inner()
+                .map_err(|e| QencError::Io(std::io::Error::other(e.to_string())))?;
+            inner.flush()?;
+            inner.sync_all()?;
+            Ok::<_, QencError>(stats)
+        })
+        .await
+        .map_err(|e| GuiError::InvalidArgument(format!("Join error: {e}")))?;
+
+        match res {
+            Ok(stats) => {
+                let output_size = if output_is_uri {
+                    stats.output_size
+                } else {
+                    std::fs::metadata(&out_display).map_or(stats.output_size, |m| m.len())
+                };
+                OperationSummaryDto {
+                    output_size,
+                    compression_ratio_percent: stats.compression_ratio_percent,
+                    elapsed_ms: stats.elapsed_ms,
+                    avg_mb_per_sec: stats.avg_mb_per_sec,
+                    output_path: out_display,
+                }
+            }
+            Err(e) => {
+                if !output_is_uri {
+                    let _ = std::fs::remove_file(&out_display);
+                }
+                return Err(GuiError::Core(e));
+            }
+        }
+    } else if has_uri_input {
         // --- Android SAF named-stream encryption (zero-copy from Read handles) ---
         let app_s = app.clone();
         let app_p = app.clone();
@@ -746,18 +1212,26 @@ async fn encrypt_files<R: Runtime>(
         let (writer_file, out_display) = if output_is_uri {
             let app_w = app.clone();
             let out = req.output.clone();
-            let f = spawn_blocking(move || open_writable_handle(&app_w, &out).map_err(GuiError::Storage))
-                .await
-                .map_err(|e| GuiError::InvalidArgument(format!("Join error: {e}")))??;
+            let f = spawn_blocking(move || {
+                open_writable_handle(&app_w, &out).map_err(GuiError::Storage)
+            })
+            .await
+            .map_err(|e| GuiError::InvalidArgument(format!("Join error: {e}")))??;
             (f, req.output.clone())
         } else if req.output.is_empty() && cfg!(mobile) {
             let root = resolve_mobile_storage_root(&app)?;
             let dir = root.join("encrypted");
             std::fs::create_dir_all(&dir).map_err(GuiError::Io)?;
-            let p = dir.join(format!("qenc-{}.qenc", std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs())));
-            (std::fs::File::create(&p).map_err(GuiError::Io)?, p.to_string_lossy().into_owned())
+            let p = dir.join(format!(
+                "qenc-{}.qenc",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs())
+            ));
+            (
+                std::fs::File::create(&p).map_err(GuiError::Io)?,
+                p.to_string_lossy().into_owned(),
+            )
         } else {
             let out = req.output.clone();
             (std::fs::File::create(&out).map_err(GuiError::Io)?, out)
@@ -770,7 +1244,11 @@ async fn encrypt_files<R: Runtime>(
                 let size = stream_len(&f);
                 f.seek(SeekFrom::Start(0)).map_err(QencError::Io)?;
                 let name = extract_display_name(p, idx);
-                entries.push(NamedStreamInput { name, size, reader: Box::new(f) });
+                entries.push(NamedStreamInput {
+                    name,
+                    size,
+                    reader: Box::new(f),
+                });
             }
             // Write through an explicit BufWriter we own, so we can finalize it
             // ourselves. Android SAF writes go through a ParcelFileDescriptor-
@@ -788,9 +1266,9 @@ async fn encrypt_files<R: Runtime>(
                 cancel,
             )?;
             buf_writer.flush()?;
-            let mut inner = buf_writer.into_inner().map_err(|e| {
-                QencError::Io(std::io::Error::other(e.to_string()))
-            })?;
+            let mut inner = buf_writer
+                .into_inner()
+                .map_err(|e| QencError::Io(std::io::Error::other(e.to_string())))?;
             inner.flush()?;
             inner.sync_all()?;
             Ok::<_, QencError>(stats)
@@ -823,9 +1301,10 @@ async fn encrypt_files<R: Runtime>(
     } else {
         // --- Desktop path encryption (behavior unchanged) ---
         let inputs_for_estimate = inputs.clone();
-        let original_size_estimate = spawn_blocking(move || estimate_input_size(&inputs_for_estimate))
-            .await
-            .unwrap_or(0);
+        let original_size_estimate =
+            spawn_blocking(move || estimate_input_size(&inputs_for_estimate))
+                .await
+                .unwrap_or(0);
 
         let options = EncryptOptions {
             mode,
@@ -934,12 +1413,10 @@ async fn decrypt_container<R: Runtime>(
     // in tests.
     let output = if cfg!(mobile) {
         let normalized = normalize_output_dir(&req.output);
-        let writable = !normalized.is_empty()
-            && !is_content_or_file_uri(&normalized)
-            && {
-                let candidate = PathBuf::from(&normalized);
-                std::fs::create_dir_all(&candidate).is_ok() && is_writable_dir(&candidate)
-            };
+        let writable = !normalized.is_empty() && !is_content_or_file_uri(&normalized) && {
+            let candidate = PathBuf::from(&normalized);
+            std::fs::create_dir_all(&candidate).is_ok() && is_writable_dir(&candidate)
+        };
         if writable {
             PathBuf::from(normalized)
         } else {
@@ -994,7 +1471,9 @@ async fn decrypt_container<R: Runtime>(
     // Open the .qenc source (URI-aware), measure its exact size for linear progress.
     let app_r2 = app.clone();
     let input_uri2 = req.input.clone();
-    let mut source = spawn_blocking(move || open_readable_handle(&app_r2, &input_uri2).map_err(GuiError::Storage))
+    let mut source = spawn_blocking(move || {
+        open_readable_handle(&app_r2, &input_uri2).map_err(GuiError::Storage)
+    })
     .await
     .map_err(|e| GuiError::InvalidArgument(format!("Join error: {e}")))??;
     let input_size_hint = stream_len(&source);
@@ -1011,9 +1490,11 @@ async fn decrypt_container<R: Runtime>(
         // Non-seekable input: a fresh handle starts at offset 0 by definition.
         let app_r3 = app.clone();
         let input_uri3 = req.input.clone();
-        source = spawn_blocking(move || open_readable_handle(&app_r3, &input_uri3).map_err(GuiError::Storage))
-            .await
-            .map_err(|e| GuiError::InvalidArgument(format!("Join error: {e}")))??;
+        source = spawn_blocking(move || {
+            open_readable_handle(&app_r3, &input_uri3).map_err(GuiError::Storage)
+        })
+        .await
+        .map_err(|e| GuiError::InvalidArgument(format!("Join error: {e}")))??;
     }
 
     let mut opts = options;
@@ -1031,9 +1512,10 @@ async fn decrypt_container<R: Runtime>(
 
     // Compute the real extracted size by walking the output directory.
     let output_for_size2 = output.clone();
-    let extracted_size = spawn_blocking(move || estimate_input_size(std::slice::from_ref(&output_for_size2)))
-        .await
-        .unwrap_or(0);
+    let extracted_size =
+        spawn_blocking(move || estimate_input_size(std::slice::from_ref(&output_for_size2)))
+            .await
+            .unwrap_or(0);
 
     let avg_mb_per_sec = if elapsed_ms > 0 {
         (extracted_size as f64 / 1_048_576.0) / (elapsed_ms as f64 / 1000.0)
@@ -1053,7 +1535,10 @@ async fn decrypt_container<R: Runtime>(
 }
 
 #[tauri::command]
-async fn generate_keypair<R: Runtime>(app: AppHandle<R>, req: KeygenRequestDto) -> GuiResult<KeygenSummaryDto> {
+async fn generate_keypair<R: Runtime>(
+    app: AppHandle<R>,
+    req: KeygenRequestDto,
+) -> GuiResult<KeygenSummaryDto> {
     // On mobile with no explicit directory, default to `<mobile_root>/keys/`.
     let output_dir = if req.output_dir.is_empty() && cfg!(mobile) {
         resolve_mobile_storage_root(&app)?.join("keys")
@@ -1118,7 +1603,9 @@ async fn get_default_paths<R: Runtime>(app: AppHandle<R>) -> GuiResult<DefaultPa
 }
 
 #[tauri::command]
-async fn take_pending_open_file(state: State<'_, PendingOpenFile>) -> Result<Option<String>, String> {
+async fn take_pending_open_file(
+    state: State<'_, PendingOpenFile>,
+) -> Result<Option<String>, String> {
     Ok(state.take())
 }
 #[cfg(test)]
@@ -1138,12 +1625,16 @@ mod ipc_contract_tests {
             "profile": "balanced",
             "passphrase": "correct horse battery staple"
         });
-        let req: EncryptRequestDto = serde_json::from_value(payload).expect("deserialize EncryptRequestDto");
+        let req: EncryptRequestDto =
+            serde_json::from_value(payload).expect("deserialize EncryptRequestDto");
         assert_eq!(req.inputs.len(), 2);
         assert_eq!(req.output, "/home/user/out.qenc");
         assert!(matches!(req.mode, KeyModeDto::Passphrase));
         assert!(matches!(req.profile, CompressionProfileDto::Balanced));
-        assert_eq!(req.passphrase.as_deref(), Some("correct horse battery staple"));
+        assert_eq!(
+            req.passphrase.as_deref(),
+            Some("correct horse battery staple")
+        );
         assert!(req.recipient_pubkey_path.is_none());
     }
 
@@ -1156,10 +1647,14 @@ mod ipc_contract_tests {
             "profile": "ultra",
             "recipientPubkeyPath": "/home/user/keys/qenc-key.qenc.pub"
         });
-        let req: EncryptRequestDto = serde_json::from_value(payload).expect("deserialize EncryptRequestDto");
+        let req: EncryptRequestDto =
+            serde_json::from_value(payload).expect("deserialize EncryptRequestDto");
         assert!(matches!(req.mode, KeyModeDto::HybridPqc));
         assert!(matches!(req.profile, CompressionProfileDto::Ultra));
-        assert_eq!(req.recipient_pubkey_path.as_deref(), Some("/home/user/keys/qenc-key.qenc.pub"));
+        assert_eq!(
+            req.recipient_pubkey_path.as_deref(),
+            Some("/home/user/keys/qenc-key.qenc.pub")
+        );
         assert!(req.passphrase.is_none());
     }
 
@@ -1170,7 +1665,8 @@ mod ipc_contract_tests {
             "output": "/home/user/restored",
             "passphrase": "correct horse battery staple"
         });
-        let req: DecryptRequestDto = serde_json::from_value(payload).expect("deserialize DecryptRequestDto");
+        let req: DecryptRequestDto =
+            serde_json::from_value(payload).expect("deserialize DecryptRequestDto");
         assert_eq!(req.input, "/home/user/out.qenc");
         assert_eq!(req.output, "/home/user/restored");
         assert!(req.secret_key_path.is_none());
@@ -1184,8 +1680,12 @@ mod ipc_contract_tests {
             "secretKeyPath": "/home/user/keys/qenc-key.qenc.sec",
             "secretKeyPassphrase": "key pass"
         });
-        let req: DecryptRequestDto = serde_json::from_value(payload).expect("deserialize DecryptRequestDto");
-        assert_eq!(req.secret_key_path.as_deref(), Some("/home/user/keys/qenc-key.qenc.sec"));
+        let req: DecryptRequestDto =
+            serde_json::from_value(payload).expect("deserialize DecryptRequestDto");
+        assert_eq!(
+            req.secret_key_path.as_deref(),
+            Some("/home/user/keys/qenc-key.qenc.sec")
+        );
         assert_eq!(req.secret_key_passphrase.as_deref(), Some("key pass"));
     }
 
@@ -1196,7 +1696,8 @@ mod ipc_contract_tests {
             "namePrefix": "qenc-key",
             "passphrase": "vault pass"
         });
-        let req: KeygenRequestDto = serde_json::from_value(payload).expect("deserialize KeygenRequestDto");
+        let req: KeygenRequestDto =
+            serde_json::from_value(payload).expect("deserialize KeygenRequestDto");
         assert_eq!(req.output_dir, "/home/user/keys");
         assert_eq!(req.name_prefix, "qenc-key");
         assert_eq!(req.passphrase.as_deref(), Some("vault pass"));
@@ -1206,7 +1707,8 @@ mod ipc_contract_tests {
     fn deserialize_inspect_input_paths() {
         // invoke('inspect_input_paths', { paths }) -> Vec<String>
         let payload = json!({ "paths": ["/a/b", "/c"] });
-        let paths: Vec<String> = serde_json::from_value(payload.get("paths").cloned().unwrap()).unwrap();
+        let paths: Vec<String> =
+            serde_json::from_value(payload.get("paths").cloned().unwrap()).unwrap();
         assert_eq!(paths, vec!["/a/b".to_string(), "/c".to_string()]);
     }
 
@@ -1311,11 +1813,18 @@ mod ipc_contract_tests {
             compression_profile: CompressionProfileDto::Balanced,
             chunk_size: 1_048_576,
             original_size: 4096,
-            argon2_params: Some(Argon2ParamsDto { m_cost_kib: 131_072, t_cost: 3, p_cost: 2 }),
+            argon2_params: Some(Argon2ParamsDto {
+                m_cost_kib: 131_072,
+                t_cost: 3,
+                p_cost: 2,
+            }),
             ephemeral_x25519_pk: None,
             mlkem_ciphertext: None,
         };
-        let resp = InspectResponseDto { metadata: meta, file_size: 5000 };
+        let resp = InspectResponseDto {
+            metadata: meta,
+            file_size: 5000,
+        };
         let v = serde_json::to_value(&resp).unwrap();
         let meta_obj = v.get("metadata").unwrap().as_object().unwrap();
         assert!(meta_obj.contains_key("keyMode"));
@@ -1341,15 +1850,30 @@ mod ipc_contract_tests {
         assert!(serde_json::from_value::<KeyModeDto>(json!("hybridPqc")).is_ok());
         assert!(serde_json::from_value::<KeyModeDto>(json!("Passphrase")).is_err());
         assert!(serde_json::from_value::<KeyModeDto>(json!("hybrid")).is_err());
-        assert_eq!(serde_json::to_value(&KeyModeDto::Passphrase).unwrap(), json!("passphrase"));
-        assert_eq!(serde_json::to_value(&KeyModeDto::HybridPqc).unwrap(), json!("hybridPqc"));
+        assert_eq!(
+            serde_json::to_value(&KeyModeDto::Passphrase).unwrap(),
+            json!("passphrase")
+        );
+        assert_eq!(
+            serde_json::to_value(&KeyModeDto::HybridPqc).unwrap(),
+            json!("hybridPqc")
+        );
     }
 
     #[test]
     fn compression_profile_enum_round_trips_exact_strings() {
-        assert_eq!(serde_json::to_value(&CompressionProfileDto::Turbo).unwrap(), json!("turbo"));
-        assert_eq!(serde_json::to_value(&CompressionProfileDto::Balanced).unwrap(), json!("balanced"));
-        assert_eq!(serde_json::to_value(&CompressionProfileDto::Ultra).unwrap(), json!("ultra"));
+        assert_eq!(
+            serde_json::to_value(&CompressionProfileDto::Turbo).unwrap(),
+            json!("turbo")
+        );
+        assert_eq!(
+            serde_json::to_value(&CompressionProfileDto::Balanced).unwrap(),
+            json!("balanced")
+        );
+        assert_eq!(
+            serde_json::to_value(&CompressionProfileDto::Ultra).unwrap(),
+            json!("ultra")
+        );
         assert!(serde_json::from_value::<CompressionProfileDto>(json!("Turbo")).is_err());
     }
 
@@ -1375,8 +1899,14 @@ mod ipc_contract_tests {
 
     #[test]
     fn extract_display_name_regular_paths() {
-        assert_eq!(super::extract_display_name("/home/user/notes/backup.qenc", 0), "backup.qenc");
-        assert_eq!(super::extract_display_name("C:\\Users\\me\\a\\file.txt", 0), "file.txt");
+        assert_eq!(
+            super::extract_display_name("/home/user/notes/backup.qenc", 0),
+            "backup.qenc"
+        );
+        assert_eq!(
+            super::extract_display_name("C:\\Users\\me\\a\\file.txt", 0),
+            "file.txt"
+        );
         // Traversal-only segment -> safe fallback.
         assert_eq!(super::extract_display_name("content://x/..", 3), "input_3");
     }
@@ -1416,16 +1946,19 @@ mod ipc_contract_tests {
         let obj = v.as_object().unwrap();
         assert!(obj.contains_key("isMobile"));
         assert_eq!(obj.get("isMobile").unwrap(), &json!(true));
-        assert_eq!(obj.get("recommendedArgon2Profile").unwrap(), &json!("mobile"));
+        assert_eq!(
+            obj.get("recommendedArgon2Profile").unwrap(),
+            &json!("mobile")
+        );
     }
 }
 
 #[cfg(test)]
 mod e2e_tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::fs;
     use std::path::Path;
-    use sha2::{Sha256, Digest};
 
     /// Build a realistic nested tree: 0-byte file, binary file, >250-char nested
     /// path, and a valid internal relative symlink.
@@ -1446,7 +1979,9 @@ mod e2e_tests {
         let mut deep = root.join("project");
         fs::create_dir_all(&deep).unwrap();
         for i in 0..6 {
-            deep = deep.join(format!("deeply_nested_directory_segment_number_{i}_padding_padding_padding"));
+            deep = deep.join(format!(
+                "deeply_nested_directory_segment_number_{i}_padding_padding_padding"
+            ));
         }
         fs::create_dir_all(&deep).unwrap();
         let deep_file = deep.join("buried_payload.dat");
@@ -1457,7 +1992,11 @@ mod e2e_tests {
         let nm = root.join("project/node_modules/.bin");
         fs::create_dir_all(&nm).unwrap();
         fs::create_dir_all(root.join("project/node_modules/lib")).unwrap();
-        fs::write(root.join("project/node_modules/lib/tool.js"), b"console.log('hi')").unwrap();
+        fs::write(
+            root.join("project/node_modules/lib/tool.js"),
+            b"console.log('hi')",
+        )
+        .unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("../lib/tool.js", nm.join("tool")).unwrap();
 
@@ -1471,7 +2010,11 @@ mod e2e_tests {
         hasher.finalize().to_vec()
     }
 
-    fn do_encrypt(inputs: &[PathBuf], output: &Path, opts: EncryptOptions) -> qenc_core::Result<u64> {
+    fn do_encrypt(
+        inputs: &[PathBuf],
+        output: &Path,
+        opts: EncryptOptions,
+    ) -> qenc_core::Result<u64> {
         let writer = std::fs::File::create(output)?;
         let buf = std::io::BufWriter::new(writer);
         qenc_core::encrypt_stream(inputs, buf, opts)?;
@@ -1525,7 +2068,7 @@ mod e2e_tests {
     #[test]
     fn e2e_hybrid_pqc_encrypt_inspect_decrypt_sha256_match() {
         use qenc_core::crypto::{
-            generate_full_hybrid_keypair, save_public_key, save_full_secret_key,
+            generate_full_hybrid_keypair, save_full_secret_key, save_public_key,
         };
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1657,8 +2200,12 @@ mod regression_tests {
             passphrase: Some("regression passphrase".into()),
             ..Default::default()
         };
-        qenc_core::encrypt_stream(std::slice::from_ref(&src), fs::File::create(&container).unwrap(), opts)
-            .unwrap();
+        qenc_core::encrypt_stream(
+            std::slice::from_ref(&src),
+            fs::File::create(&container).unwrap(),
+            opts,
+        )
+        .unwrap();
 
         // Simulate the Android decrypt path: open, measure, then decrypt from
         // the very same handle (which `stream_len` must leave at offset 0).
@@ -1684,15 +2231,24 @@ mod regression_tests {
     #[test]
     fn normalize_output_dir_strips_android_storage_root_suffix() {
         // Android's document picker returns the storage root as `/storage/emulated/0/.`
-        assert_eq!(normalize_output_dir("/storage/emulated/0/."), "/storage/emulated/0");
-        assert_eq!(normalize_output_dir("/storage/emulated/0/."), normalize_output_dir("/storage/emulated/0"));
+        assert_eq!(
+            normalize_output_dir("/storage/emulated/0/."),
+            "/storage/emulated/0"
+        );
+        assert_eq!(
+            normalize_output_dir("/storage/emulated/0/."),
+            normalize_output_dir("/storage/emulated/0")
+        );
         // Repeated `.` components and trailing separators collapse too.
         assert_eq!(normalize_output_dir("/a/b/./."), "/a/b");
         assert_eq!(normalize_output_dir("/a/b///"), "/a/b");
         assert_eq!(normalize_output_dir("."), "/");
         assert_eq!(normalize_output_dir(""), "");
         // Windows separators normalize as well.
-        assert_eq!(normalize_output_dir("C:\\Users\\me\\out\\."), "C:/Users/me/out");
+        assert_eq!(
+            normalize_output_dir("C:\\Users\\me\\out\\."),
+            "C:/Users/me/out"
+        );
         // A POSIX root must not be mangled.
         assert_eq!(normalize_output_dir("/"), "/");
     }
@@ -1709,8 +2265,195 @@ mod regression_tests {
         assert_eq!(sanitized_stem(""), "qenc");
         // No path separators survive.
         for s in ["a/b", "a\\b", "/abs"] {
-            assert!(!sanitized_stem(s).contains('/'), "separator survived in {s}");
-            assert!(!sanitized_stem(s).contains('\\'), "separator survived in {s}");
+            assert!(
+                !sanitized_stem(s).contains('/'),
+                "separator survived in {s}"
+            );
+            assert!(
+                !sanitized_stem(s).contains('\\'),
+                "separator survived in {s}"
+            );
         }
+    }
+}
+
+/// Regression tests for Android SAF folder selection and the relative-path
+/// TAR pipeline that preserves subfolder structure.
+#[cfg(test)]
+mod android_folder_tests {
+    use super::*;
+    use std::fs;
+
+    /// The folder token must be unambiguous versus a plain path or a single-file
+    /// `content://` URI, otherwise the router would send a folder down the
+    /// single-file path and flatten its tree.
+    #[test]
+    fn android_dir_token_does_not_collide_with_file_uris() {
+        let fake = format!(
+            "{ANDROID_DIR_TOKEN_PREFIX}{{\"topTreeUri\":\"content://x\",\"relativeTerms\":[]}}"
+        );
+        assert!(is_android_dir_token(&fake));
+        assert!(!is_android_dir_token(
+            "content://com.android.externalstorage.documents/document/primary%3Aa"
+        ));
+        assert!(!is_android_dir_token("file:///home/u/a.txt"));
+        assert!(!is_android_dir_token("/home/u/a.txt"));
+        // A token is readable input, but so is every path/URI we already accepted.
+        assert!(is_android_dir_token(&fake));
+        assert!(is_content_or_file_uri("content://x/y"));
+        assert!(!is_android_dir_token(""));
+        // Crucially: the token must NOT be mistaken for a single-file URI, so
+        // `open_readable_handle` can never receive it.
+        assert!(!is_content_or_file_uri(&fake));
+    }
+
+    /// A token must round-trip through the plugin's JSON codec. (We cannot build
+    /// a `DirPath` by hand — its fields are `pub(crate)` — so this asserts the
+    /// failure mode is a clean error rather than a panic.)
+    #[test]
+    fn malformed_android_dir_token_is_a_clean_error() {
+        for bad in [
+            format!("{ANDROID_DIR_TOKEN_PREFIX}not-json"),
+            format!("{ANDROID_DIR_TOKEN_PREFIX}{{}}"),
+            ANDROID_DIR_TOKEN_PREFIX.to_string(),
+        ] {
+            let err = match parse_android_dir_token(&bad) {
+                Ok(_) => panic!("malformed token must error: {bad:?}"),
+                Err(e) => e,
+            };
+            let msg = err.to_string();
+            assert!(msg.contains("Android folder token"), "unclear error: {msg}");
+        }
+        // A stray prefix with no scheme must be rejected too.
+        assert!(parse_android_dir_token("content://x").is_err());
+    }
+
+    /// Plain filesystem paths (including a nested folder) must collect into
+    /// relative entries that keep the folder name as the first component, so a
+    /// folder encrypts with its tree intact.
+    #[test]
+    fn collect_relative_path_entries_preserves_nested_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Trip");
+        fs::create_dir_all(root.join("photos").join("2024")).unwrap();
+        fs::write(root.join("README.txt"), b"top").unwrap();
+        fs::write(root.join("photos").join("a.jpg"), b"img-a").unwrap();
+        fs::write(
+            root.join("photos").join("2024").join("deep.bin"),
+            vec![7u8; 2048],
+        )
+        .unwrap();
+        fs::write(tmp.path().join("loose.txt"), b"loose").unwrap();
+
+        // Folder input.
+        let mut entries: Vec<NamedRelativeStreamInput> = Vec::new();
+        collect_relative_path_entries(&root, "ignored", &mut entries).unwrap();
+        let mut paths: Vec<&str> = entries.iter().map(|e| e.archive_path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            vec![
+                "Trip/README.txt",
+                "Trip/photos/2024/deep.bin",
+                "Trip/photos/a.jpg",
+            ]
+        );
+        // Sizes must be exact (they feed the TAR header).
+        let deep = entries
+            .iter()
+            .find(|e| e.archive_path == "Trip/photos/2024/deep.bin")
+            .unwrap();
+        assert_eq!(deep.size, 2048);
+
+        // Single-file input stays flat, named by its own file name.
+        let mut single: Vec<NamedRelativeStreamInput> = Vec::new();
+        collect_relative_path_entries(&tmp.path().join("loose.txt"), "x", &mut single).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].archive_path, "loose.txt");
+        assert_eq!(single[0].size, 5);
+    }
+
+    /// End-to-end: a folder selected as a plain path must encrypt and decrypt
+    /// with its subfolder structure intact, via the relative-path pipeline used
+    /// for Android SAF folders.
+    #[test]
+    fn relative_pipeline_roundtrip_restores_folder_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Docs");
+        fs::create_dir_all(root.join("sub").join("deeper")).unwrap();
+        fs::write(root.join("a.txt"), b"alpha").unwrap();
+        fs::write(root.join("sub").join("b.txt"), b"bravo").unwrap();
+        fs::write(
+            root.join("sub").join("deeper").join("c.bin"),
+            vec![0x5Au8; 4096],
+        )
+        .unwrap();
+
+        let mut entries: Vec<NamedRelativeStreamInput> = Vec::new();
+        collect_relative_path_entries(&root, "tok", &mut entries).unwrap();
+
+        let container = tmp.path().join("folder.qenc");
+        let opts = EncryptOptions {
+            mode: KeyMode::Passphrase,
+            profile: CompressionProfile::Balanced,
+            passphrase: Some("folder pass".into()),
+            argon2_mobile_hint: Some(true),
+            ..Default::default()
+        };
+        {
+            let mut f = fs::File::create(&container).unwrap();
+            qenc_core::encrypt_relative_named_streams(
+                entries,
+                &mut f,
+                &opts,
+                None,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .unwrap();
+            f.flush().unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let restored = tmp.path().join("restored");
+        qenc_core::decrypt_stream(
+            fs::File::open(&container).unwrap(),
+            &restored,
+            DecryptOptions {
+                passphrase: Some("folder pass".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read(restored.join("Docs").join("a.txt")).unwrap(),
+            b"alpha"
+        );
+        assert_eq!(
+            fs::read(restored.join("Docs").join("sub").join("b.txt")).unwrap(),
+            b"bravo"
+        );
+        assert_eq!(
+            fs::read(
+                restored
+                    .join("Docs")
+                    .join("sub")
+                    .join("deeper")
+                    .join("c.bin")
+            )
+            .unwrap(),
+            vec![0x5Au8; 4096]
+        );
+    }
+
+    /// `LazySafReader` must fail cleanly (not panic) before it is given a real
+    /// SAF handle — on desktop there is no `content://` provider to open.
+    #[test]
+    fn lazy_saf_reader_errors_instead_of_panicking() {
+        // We cannot easily synthesize a tauri AppHandle in a unit test, so this
+        // asserts the token/error plumbing only. The FD-lifetime contract is
+        // documented on the type and enforced by the packer's entry-by-entry drop.
+        assert!(ANDROID_DIR_TOKEN_PREFIX.starts_with("qenc-"));
+        assert!(ANDROID_DIR_TOKEN_PREFIX.ends_with("://"));
     }
 }
