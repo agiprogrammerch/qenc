@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="description" content="QENC - Post-Quantum Encrypted Container" />
   <title>QENC</title>
-  <script type="module" crossorigin src="/assets/index-DeFXst0J.js"></script>
+  <script type="module" crossorigin src="/assets/index-BOJT7wcl.js"></script>
   <link rel="stylesheet" crossorigin href="/assets/index-DEVpHnd5.css">
 </head>
 <body>
@@ -25,7 +25,7 @@
     </header>
 
     <nav class="tabs" role="tablist" aria-label="Main navigation">
-      <button class="tab" role="tab" aria-selected="true" data-tab="encrypt" id="tab-encrypt">
+      <button class="tab active" role="tab" aria-selected="true" data-tab="encrypt" id="tab-encrypt">
         <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
           <rect x="2" y="4" width="20" height="16" rx="2"/>
           <path d="M6 8h12M10 12h8M10 16h4"/>
@@ -145,7 +145,7 @@
             <div class="input-group">
               <label for="pubkeyInput">Recipient Public Key (.qenc.pub)</label>
               <div class="file-input-wrapper">
-                <input type="file" id="pubkeyInput" accept=".qenc.pub" />
+                <input type="text" id="pubkeyInput" placeholder="No key selected" readonly />
                 <button type="button" class="btn btn-secondary" id="browsePubkey">Browse</button>
               </div>
               <span class="file-selected" id="pubkeySelected"></span>
@@ -212,7 +212,7 @@
             <div class="input-group">
               <label for="decryptSecKey">Secret Key (.qenc.sec)</label>
               <div class="file-input-wrapper">
-                <input type="file" id="decryptSecKey" accept=".qenc.sec" />
+                <input type="text" id="decryptSecKey" placeholder="No key selected" readonly />
                 <button type="button" class="btn btn-secondary" id="browseDecryptSecKey">Browse</button>
               </div>
               <span class="file-selected" id="decryptSecKeySelected"></span>

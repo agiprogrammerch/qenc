@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
+import type { UnlistenFn } from '@tauri-apps/api/event';
 import type {
   QencMetadata,
   ProgressEvent,
@@ -291,6 +292,10 @@ async function pickSaveFile(
 }
 
 function updateFileInputDisplay(inputEl: HTMLInputElement, selectedEl: HTMLElement, path: string): void {
+  // Guard: writing a non-empty string to an <input type="file">.value throws
+  // InvalidStateError in every browser, which used to crash the Decrypt
+  // drop-path whenever a .qenc.sec key rode along with a container.
+  if (inputEl.type !== 'text') inputEl.type = 'text';
   inputEl.value = path;
   selectedEl.textContent = path.split(/[/\\]/).pop() || path;
   selectedEl.classList.remove('hidden');
@@ -440,66 +445,158 @@ function updateDecryptCredentialsUI(mode: 'passphrase' | 'hybridPqc'): void {
   els.decryptHybridFields.classList.toggle('hidden', mode !== 'hybridPqc');
 }
 
-// --- Drag and Drop (Tauri v2) ---
-function setupTauriDragAndDrop(): void {
-  const webview = getCurrentWebview();
-  
-  webview.onDragDropEvent((event) => {
+// --- Drag and Drop (Tauri v2, desktop) ---
+//
+// Linux/WebKitGTK file drags MUST be taken from Tauri's native
+// `onDragDropEvent` (which yields real filesystem paths). HTML5
+// `e.dataTransfer.files` exposes no paths in WebKitGTK, and v1's
+// `tauri://file-drop` no longer exists in v2.
+//
+// ROOT CAUSE of the Linux Encrypt-tab failure (verified by rendering the built
+// bundle in a browser): `ui/index.html` declared the default Encrypt tab as
+// `class="tab"` with NO `active` class, so `document.querySelector('.tab.active')`
+// returned `null` and `activeTab` was `undefined` — the handler's
+// `if (activeTab === 'encrypt')` never matched and every drop was silently
+// discarded. The markup now carries `active`, and the active tab is derived from
+// the VISIBLE PANEL (authoritative) with a `.tab.active` fallback, so the drop
+// can never be routed to `undefined` again.
+//
+// DELIBERATELY NO COORDINATE HIT-TESTING. Filtering drops by
+// `event.payload.position` vs. `getBoundingClientRect()` is the classic way to
+// break drag & drop on Linux WebKitGTK: physical-vs-logical pixel scaling,
+// window decorations and page scrolling all skew that math, so valid drops get
+// silently discarded. The active tab is the only signal we trust, which is also
+// what makes "drop anywhere in the window" work.
+
+/** Unlisten handle for the webview drag-drop listener (registered exactly once). */
+let dragDropUnlisten: UnlistenFn | null = null;
+
+/** The tab whose panel is currently on screen (`null` only if the DOM is torn). */
+function getActiveTabName(): 'encrypt' | 'decrypt' | 'keys' | null {
+  // The visible panel is authoritative — `switchTab` toggles `hidden` on panels
+  // and `active` on tab buttons together.
+  const panel = document.querySelector<HTMLElement>('.tab-panel:not(.hidden)');
+  if (panel && panel.dataset.tab) {
+    return panel.dataset.tab as 'encrypt' | 'decrypt' | 'keys';
+  }
+  const tab = document.querySelector<HTMLElement>('.tab.active');
+  if (tab && tab.dataset.tab) {
+    return tab.dataset.tab as 'encrypt' | 'decrypt' | 'keys';
+  }
+  return null;
+}
+
+/**
+ * Normalizes one path handed to us by the OS.
+ *
+ * Tauri v2 on Linux/Windows emits raw filesystem paths, so those are returned
+ * untouched — including paths containing spaces, `#`, or `?`. Percent-decoding
+ * is applied ONLY to `file://` URIs (which can arrive from a DOM drag), so a
+ * legitimate raw path that merely looks like a URI is never mangled.
+ */
+function normalizeDroppedPath(raw: string): string {
+  if (!raw) return '';
+  if (!raw.startsWith('file://')) return raw;
+
+  let rest = raw.slice('file://'.length);
+  const slash = rest.indexOf('/');
+  const authority = slash > 0 ? rest.slice(0, slash) : rest;
+  // Strip the authority (normally empty, sometimes "localhost").
+  if (authority === '' || authority === 'localhost') {
+    rest = slash > 0 ? rest.slice(slash) : '/' + authority;
+  }
+  try {
+    return decodeURIComponent(rest);
+  } catch {
+    // Malformed escapes: the raw value is still a usable best effort.
+    return rest;
+  }
+}
+
+/** Encrypt tab: queue every dropped path (files, folders, or a mix). */
+async function handleEncryptDrop(paths: string[]): Promise<void> {
+  // Deduplicate before hitting the backend so re-dropping is a no-op.
+  const fresh = paths.filter((p) => !state.encrypt.files.some((f) => f.path === p));
+  if (fresh.length === 0) return;
+  await addFilesToEncrypt(fresh);
+}
+
+/** Decrypt tab: load a dropped `.qenc`, and fill the secret key if one came along. */
+function handleDecryptDrop(paths: string[]): void {
+  const qencFiles = paths.filter((p) => p.toLowerCase().endsWith('.qenc'));
+  const secFiles = paths.filter((p) => p.toLowerCase().endsWith('.qenc.sec'));
+
+  if (qencFiles.length > 0) {
+    loadDecryptFile(qencFiles[0]);
+    if (secFiles.length > 0) {
+      updateFileInputDisplay(els.decryptSecKey, els.decryptSecKeySelected, secFiles[0]);
+    }
+  } else if (secFiles.length > 0) {
+    updateFileInputDisplay(els.decryptSecKey, els.decryptSecKeySelected, secFiles[0]);
+    showToast({
+      type: 'info',
+      title: 'Secret Key Selected',
+      message: 'Please also drop or select a .qenc file to decrypt',
+    });
+  } else {
+    showToast({
+      type: 'error',
+      title: 'Invalid File',
+      message: 'Please drop a .qenc file (and optionally a .qenc.sec file)',
+    });
+  }
+}
+
+async function setupTauriDragAndDrop(): Promise<void> {
+  if (state.isMobile) return; // Android: taps replace drags; the API is desktop-only.
+  if (dragDropUnlisten) return; // Never register a second listener.
+
+  // Synchronous guards first, so the webview can never navigate before the
+  // async native listener resolves.
+  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('drop', (e) => e.preventDefault());
+
+  dragDropUnlisten = await getCurrentWebview().onDragDropEvent((event) => {
     const payload = event.payload;
-    const activeTab = (document.querySelector('.tab.active') as HTMLElement | null)?.dataset.tab;
-    
-    // Handle drag enter/over - highlight drop zone
+    // Fall back to the default tab so a detection failure can never silently
+    // swallow a drop.
+    const activeTab = getActiveTabName() ?? 'encrypt';
+
     if (payload.type === 'enter' || payload.type === 'over') {
-      if (activeTab === 'encrypt') {
-        els.encryptDropZone.classList.add('drag-active');
-      } else if (activeTab === 'decrypt') {
+      // Only highlight a dropzone that is actually on screen. The Keys tab has
+      // no drop target, so dropping there is a plain no-op (and must not light
+      // up a dropzone that lives in a hidden panel).
+      if (activeTab === 'decrypt') {
         els.decryptDropZone.classList.add('drag-active');
+      } else if (activeTab === 'encrypt') {
+        els.encryptDropZone.classList.add('drag-active');
       }
       return;
     }
-    
-    // Handle drag leave
+
     if (payload.type === 'leave') {
       els.encryptDropZone.classList.remove('drag-active');
       els.decryptDropZone.classList.remove('drag-active');
       return;
     }
-    
-    // Handle drop - payload has paths property
-    if (payload.type === 'drop' && payload.paths) {
-      const paths = payload.paths;
+
+    if (payload.type === 'drop' && Array.isArray(payload.paths)) {
       els.encryptDropZone.classList.remove('drag-active');
       els.decryptDropZone.classList.remove('drag-active');
-      
-      if (activeTab === 'encrypt') {
-        // On Encrypt tab: add all dropped files/folders
-        addFilesToEncrypt(paths);
-      } else if (activeTab === 'decrypt') {
-        // On Decrypt tab: handle intelligently
-        const qencFiles = paths.filter(p => p.toLowerCase().endsWith('.qenc'));
-        const secFiles = paths.filter(p => p.toLowerCase().endsWith('.qenc.sec'));
-        
-        if (qencFiles.length > 0) {
-          // Prioritize .qenc file
-          loadDecryptFile(qencFiles[0]);
-          if (secFiles.length > 0) {
-            // Also populate secret key if dropped
-            updateFileInputDisplay(els.decryptSecKey, els.decryptSecKeySelected, secFiles[0]);
-          }
-        } else if (secFiles.length > 0) {
-          // Only .qenc.sec dropped
-          updateFileInputDisplay(els.decryptSecKey, els.decryptSecKeySelected, secFiles[0]);
-          showToast({ type: 'info', title: 'Secret Key Selected', message: 'Please also drop or select a .qenc file to decrypt' });
-        } else {
-          showToast({ type: 'error', title: 'Invalid File', message: 'Please drop a .qenc file (and optionally a .qenc.sec file)' });
-        }
+
+      // Accept EVERYTHING the OS handed over: single files, many files, folders,
+      // and mixed selections alike.
+      const paths = payload.paths.map(normalizeDroppedPath).filter(Boolean);
+      if (paths.length === 0) return;
+
+      if (activeTab === 'decrypt') {
+        handleDecryptDrop(paths);
+      } else if (activeTab === 'encrypt') {
+        void handleEncryptDrop(paths);
       }
+      // The Keys tab has no drop target.
     }
   });
-
-  // Prevent default browser navigation on window dragover/drop
-  window.addEventListener('dragover', (e) => e.preventDefault());
-  window.addEventListener('drop', (e) => e.preventDefault());
 }
 
 // --- Drop Zone Click Handlers ---
@@ -1011,7 +1108,7 @@ async function init(): Promise<void> {
 // onDragDropEvent is unsupported and taps replace drags)
   if (!state.isMobile) {
     try {
-      setupTauriDragAndDrop();
+      await setupTauriDragAndDrop();
     } catch (err) {
       console.warn('Drag-and-drop registration skipped:', err);
     }
